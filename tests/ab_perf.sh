@@ -89,6 +89,11 @@ if [ -z "$SRV_IP" ] || [ -z "$NETNS" ]; then
     exit 2
 fi
 
+if [ -z "$BASE_DIR" ]; then
+    echo "ERROR: --base <comparison-tree> or GAZSI_BASE_DIR is required" >&2
+    exit 2
+fi
+
 mkdir -p "$OUTDIR"
 CSV="$OUTDIR/raw.csv"
 echo "variant,concurrency,rep,requests,seconds,throughput_rps,avg_ms,p99_ms,non2xx,cpu_s,pcie_rx_MBs,pcie_tx_MBs" > "$CSV"
