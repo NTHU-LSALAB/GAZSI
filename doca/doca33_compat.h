@@ -25,9 +25,12 @@
 #ifndef GAZSI_DOCA33_COMPAT_H
 #define GAZSI_DOCA33_COMPAT_H
 
+#include <doca_version.h>
 #include <doca_flow.h>
 #include <doca_eth_rxq.h>
 #include <doca_error.h>
+
+#if DOCA_VERSION_MAJOR >= 3
 
 /* Entry flags were renamed and moved into an enum */
 #ifndef DOCA_FLOW_NO_WAIT
@@ -63,6 +66,8 @@ static inline doca_error_t gazsi_estimate_packet_buf_size(enum doca_eth_rxq_type
 
 #define doca_eth_rxq_estimate_packet_buf_size(t, r, pmt, mps, mbs, lro, out) \
 	gazsi_estimate_packet_buf_size((t), (r), (pmt), (mps), (mbs), (lro), (out))
+
+#endif /* DOCA_VERSION_MAJOR >= 3 */
 
 /*
  * DPDK 25.11 dropped the TCP option-kind constants (it keeps only flag masks).

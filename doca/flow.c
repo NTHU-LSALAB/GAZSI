@@ -203,7 +203,8 @@ doca_error_t create_tcp_cpu_pipe(struct rxq_tcp_queues *tcp_queues, struct doca_
 	for (int idx = 0; idx < tcp_queues->numq_cpu_rss; idx++)
 		rss_queues[idx] = idx;
 
-	/* DOCA33-COMPAT: RSS fields moved into a nested rss sub-struct in DOCA 3.3 */
+#if DOCA_VERSION_MAJOR >= 3
+	/* DOCA 3.3 stores RSS fields in a nested sub-structure. */
 	struct doca_flow_fwd fwd = {
 		.type = DOCA_FLOW_FWD_RSS,
 		.rss_type = DOCA_FLOW_RESOURCE_TYPE_NON_SHARED,
@@ -213,6 +214,14 @@ doca_error_t create_tcp_cpu_pipe(struct rxq_tcp_queues *tcp_queues, struct doca_
 			.nr_queues = tcp_queues->numq_cpu_rss,
 		},
 	};
+#else
+	struct doca_flow_fwd fwd = {
+		.type = DOCA_FLOW_FWD_RSS,
+		.rss_outer_flags = DOCA_FLOW_RSS_IPV4 | DOCA_FLOW_RSS_TCP,
+		.rss_queues = rss_queues,
+		.num_of_queues = tcp_queues->numq_cpu_rss,
+	};
+#endif
 
 	struct doca_flow_fwd miss_fwd = {
 		.type = DOCA_FLOW_FWD_DROP,
@@ -362,7 +371,8 @@ doca_error_t create_tcp_gpu_pipe(struct rxq_tcp_queues *tcp_queues,
 		rss_queues[idx] = flow_queue_id;
 	}
 
-	/* DOCA33-COMPAT: RSS fields moved into a nested rss sub-struct in DOCA 3.3 */
+#if DOCA_VERSION_MAJOR >= 3
+	/* DOCA 3.3 stores RSS fields in a nested sub-structure. */
 	struct doca_flow_fwd fwd = {
 		.type = DOCA_FLOW_FWD_RSS,
 		.rss_type = DOCA_FLOW_RESOURCE_TYPE_NON_SHARED,
@@ -372,6 +382,14 @@ doca_error_t create_tcp_gpu_pipe(struct rxq_tcp_queues *tcp_queues,
 			.nr_queues = tcp_queues->numq,
 		},
 	};
+#else
+	struct doca_flow_fwd fwd = {
+		.type = DOCA_FLOW_FWD_RSS,
+		.rss_outer_flags = DOCA_FLOW_RSS_IPV4 | DOCA_FLOW_RSS_TCP,
+		.rss_queues = rss_queues,
+		.num_of_queues = tcp_queues->numq,
+	};
+#endif
 
 	struct doca_flow_fwd miss_fwd = {
 		.type = DOCA_FLOW_FWD_DROP,

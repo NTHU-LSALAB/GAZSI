@@ -35,6 +35,8 @@
 #ifndef GAZSI_DOCA33_COMPAT_CUH
 #define GAZSI_DOCA33_COMPAT_CUH
 
+#include <doca_version.h>
+
 /*
  * Real SDK headers first, unmodified. Their include guards then stop the
  * function-like macros below from rewriting the SDK's own declarations.
@@ -44,6 +46,11 @@
 #include <doca_gpunetio_dev_eth_rxq.cuh>
 #include <doca_gpunetio_dev_eth_txq.cuh>
 #include <doca_error.h>
+
+/* Must match TX_BUF_MAX_SZ in doca/defines.h. */
+#define GAZSI_TX_SEND_MAX 2048
+
+#if DOCA_VERSION_MAJOR >= 3
 
 /* ---------------- RX ---------------- */
 
@@ -83,9 +90,6 @@ __device__ static inline doca_error_t gazsi_buf_get_addr(const struct doca_gpu_b
 #define doca_gpu_dev_buf_get_addr(buf, addr) gazsi_buf_get_addr((buf), (addr))
 
 /* ---------------- TX ---------------- */
-
-/* Must match TX_BUF_MAX_SZ in doca/defines.h (included later at both sites) */
-#define GAZSI_TX_SEND_MAX 2048
 
 /*
  * txq_send_thread returns void in 3.3, so there is no post-submit status to
@@ -138,5 +142,25 @@ __device__ static inline void gazsi_txq_noop(struct doca_gpu_eth_txq *txq) { (vo
 	gazsi_txq_send((txq), (buf), (nbytes))
 #define doca_gpu_dev_eth_txq_commit_strong(txq) gazsi_txq_noop(txq)
 #define doca_gpu_dev_eth_txq_push(txq) gazsi_txq_noop(txq)
+
+#else
+
+/* DOCA 2.x exposes packet buffers rather than returning packet addresses. */
+__device__ static inline uintptr_t gazsi_rxq_pkt_addr_2x(struct doca_gpu_eth_rxq *rxq,
+							 uint64_t pkt_idx)
+{
+	struct doca_gpu_buf *buf = nullptr;
+	uintptr_t addr = 0;
+
+	if (doca_gpu_dev_eth_rxq_get_buf(rxq, pkt_idx, &buf) != DOCA_SUCCESS)
+		return 0;
+	if (doca_gpu_dev_buf_get_addr(buf, &addr) != DOCA_SUCCESS)
+		return 0;
+	return addr;
+}
+
+#define GAZSI_RXQ_PKT_ADDR(rxq, pkt_idx) gazsi_rxq_pkt_addr_2x((rxq), (pkt_idx))
+
+#endif /* DOCA_VERSION_MAJOR >= 3 */
 
 #endif /* GAZSI_DOCA33_COMPAT_CUH */
