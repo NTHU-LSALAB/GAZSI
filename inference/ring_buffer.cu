@@ -20,7 +20,11 @@
 
 /*
  * GPU push: FAA(tail) for position, then store value into entry.
- * Multiple GPU threads may push concurrently (MPSC pattern for free_pool).
+ * Multiple GPU threads may push concurrently.
+ *
+ * The release-store of the entry is what publishes the slot; the acquire-load of
+ * it in a pop sees all that was written before. The rest is relaxed: an entry
+ * changes hands through its own value alone.
  */
 __device__ void gpu_iq_push(struct index_queue *q, int value)
 {
@@ -32,7 +36,7 @@ __device__ void gpu_iq_push(struct index_queue *q, int value)
         entry_ref(*(int32_t *)&q->entries[pos]);
 
     /* Spin until slot is consumed (IQ_EMPTY) — bounded by queue capacity */
-    while (entry_ref.load(cuda::memory_order_acquire) != IQ_EMPTY)
+    while (entry_ref.load(cuda::memory_order_relaxed) != IQ_EMPTY)
         ;
     entry_ref.store(value, cuda::memory_order_release);
 }
@@ -48,19 +52,14 @@ __device__ int gpu_iq_pop(struct index_queue *q)
     cuda::atomic_ref<uint32_t, cuda::thread_scope_system>
         tail_ref(*(uint32_t *)&q->tail);
 
-    static __shared__ uint32_t cached_tail;
     uint32_t h, t;
     for (;;) {
-        h = head_ref.load(cuda::memory_order_acquire);
-        t = cached_tail;
-        if (h >= t) {
-            t = tail_ref.load(cuda::memory_order_acquire);
-            cached_tail = t;
-            if (h >= t)
-                return -1;
-        }
+        h = head_ref.load(cuda::memory_order_acquire); /* before tail: never empty by mistake */
+        t = tail_ref.load(cuda::memory_order_relaxed);
+        if ((int32_t)(t - h) <= 0) /* the counters may wrap */
+            return -1;
         if (head_ref.compare_exchange_weak(h, h + 1,
-                cuda::memory_order_acq_rel, cuda::memory_order_relaxed))
+                cuda::memory_order_relaxed, cuda::memory_order_relaxed))
             break;
     }
 
@@ -71,7 +70,7 @@ __device__ int gpu_iq_pop(struct index_queue *q)
     int32_t val;
     while ((val = entry_ref.load(cuda::memory_order_acquire)) == IQ_EMPTY)
         ;
-    entry_ref.store(IQ_EMPTY, cuda::memory_order_release);
+    entry_ref.store(IQ_EMPTY, cuda::memory_order_relaxed);
     return (int)val;
 }
 
@@ -102,33 +101,18 @@ __global__ void get_gpu_clock_kernel(uint64_t *output) {
     }
 }
 
-extern "C" void gpu_conn_table_init_entry(struct inference_ring_buffer *ring,
-                                          uint32_t conn_hash, uint32_t sent_seq, uint32_t recv_ack)
+int gazsi_fill_free_pool(struct inference_payload_plane *plane)
 {
-    uint32_t idx = conn_hash & (GPU_CONN_TABLE_SIZE - 1);
-    struct gpu_conn_state *cs = &ring->conn_table[idx];
-    cs->conn_hash = conn_hash;
-    cs->sent_seq = sent_seq;
-    cs->recv_ack = recv_ack;
-    cs->cwnd = 10 * 1460;
-    cs->ssthresh = 65535;
-    cs->expected_seq = recv_ack;
-    cs->dup_ack_count = 0;
-    cs->reorder_count = 0;
-    for (int i = 0; i < 4; i++) {
-        cs->reorder_seq[i] = 0;
-        cs->reorder_len[i] = 0;
-    }
-    __atomic_store_n((uint32_t *)&cs->active, 1, __ATOMIC_RELEASE);
-}
+    static struct index_queue pool;
+    uint64_t first_id = 1;
 
-extern "C" void gpu_conn_table_clear_entry(struct inference_ring_buffer *ring, uint32_t conn_hash)
-{
-    uint32_t idx = conn_hash & (GPU_CONN_TABLE_SIZE - 1);
-    __atomic_store_n((uint32_t *)&ring->conn_table[idx].active, 0, __ATOMIC_RELEASE);
-    ring->conn_table[idx].conn_hash = 0;
-    ring->conn_table[idx].sent_seq = 0;
-    ring->conn_table[idx].recv_ack = 0;
+    pool.head = 0;
+    pool.tail = INFERENCE_RING_SIZE;
+    for (int i = 0; i < IQ_CAPACITY; i++)
+        pool.entries[i] = (i < INFERENCE_RING_SIZE) ? i : IQ_EMPTY;
+    return cudaMemcpy(&plane->free_pool, &pool, sizeof(pool), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy((void *)&plane->next_request_id, &first_id, sizeof(first_id), cudaMemcpyHostToDevice) == cudaSuccess
+        ? 0 : -1;
 }
 
 struct inference_ring_buffer* init_inference_ring_buffer(int gpu_id)
@@ -158,7 +142,8 @@ struct inference_ring_buffer* init_inference_ring_buffer(int gpu_id)
         g_ring_host = NULL;
         return NULL;
     }
-    if (cudaMemset(g_payload_device, 0, sizeof(*g_payload_device)) != cudaSuccess) {
+    if (cudaMemset(g_payload_device, 0, sizeof(*g_payload_device)) != cudaSuccess ||
+        gazsi_fill_free_pool(g_payload_device) != 0) {
         cudaFree(g_payload_device);
         cudaFreeHost(g_ring_host);
         g_payload_device = NULL;
@@ -167,6 +152,8 @@ struct inference_ring_buffer* init_inference_ring_buffer(int gpu_id)
     }
     fprintf(stderr, "[RING] Device payload plane: %zu B at %p (control plane %zu B)\n",
             sizeof(*g_payload_device), (void *)g_payload_device, sizeof(*g_ring_host));
+
+    memset(g_ring_host->conn_opens, 0, sizeof(g_ring_host->conn_opens));
 
     /* Initialize control slots (metadata only — payload lives on the device) */
     for (int i = 0; i < INFERENCE_RING_SIZE; i++) {
@@ -177,16 +164,15 @@ struct inference_ring_buffer* init_inference_ring_buffer(int gpu_id)
     }
 
     g_ring_host->head = 0;
-    g_ring_host->next_request_id = 1;
     g_ring_host->batch_epoch = 0;
     g_ring_host->pending_count = 0;
+    g_ring_host->admission_attempts = 0;
+    g_ring_host->admission_rejections = 0;
+    g_ring_host->completed_slots = 0;
+    g_ring_host->occupied_slots = 0;
+    g_ring_host->peak_occupied_slots = 0;
 
     /* Initialize FIFO index queues */
-    g_ring_host->free_pool.head = 0;
-    g_ring_host->free_pool.tail = INFERENCE_RING_SIZE;
-    for (int i = 0; i < IQ_CAPACITY; i++)
-        g_ring_host->free_pool.entries[i] = (i < INFERENCE_RING_SIZE) ? i : IQ_EMPTY;
-
     g_ring_host->request_queue.head = 0;
     g_ring_host->request_queue.tail = 0;
     for (int i = 0; i < IQ_CAPACITY; i++)
@@ -197,9 +183,12 @@ struct inference_ring_buffer* init_inference_ring_buffer(int gpu_id)
     for (int i = 0; i < IQ_CAPACITY; i++)
         g_ring_host->response_queue.entries[i] = IQ_EMPTY;
 
-    for (int i = 0; i < GPU_CONN_TABLE_SIZE; i++) {
-        memset((void *)&g_ring_host->conn_table[i], 0, sizeof(struct gpu_conn_state));
-    }
+    g_ring_host->reject_queue.head = 0;
+    g_ring_host->reject_queue.tail = 0;
+    for (int i = 0; i < IQ_CAPACITY; i++)
+        g_ring_host->reject_queue.entries[i] = IQ_EMPTY;
+    g_ring_host->batch_running = 0;
+    g_ring_host->rx_leave = 0;
 
     /* Clock synchronization - measure actual GPU frequency */
     uint64_t *d_gpu_clock;
@@ -313,19 +302,32 @@ int publish_inference_result(struct inference_ring_buffer *ring_gpu, uint32_t sl
 }
 
 /* GPU-side function: allocate ring slot via O(1) free_pool pop */
-__device__ int gpu_alloc_ring_slot(struct inference_ring_buffer *ring, uint64_t *request_id)
+__device__ int gpu_alloc_ring_slot(struct inference_ring_buffer *ring, struct inference_payload_plane *plane,
+                                   uint64_t *request_id)
 {
-    int index = gpu_iq_pop(&ring->free_pool);
-    if (index < 0)
+#ifdef GAZSI_SLOT_STATS
+    atomicAdd((unsigned long long *)&ring->admission_attempts, 1ULL);
+#endif
+    int index = gpu_iq_pop(&plane->free_pool);
+    if (index < 0) {
+#ifdef GAZSI_SLOT_STATS
+        atomicAdd((unsigned long long *)&ring->admission_rejections, 1ULL);
+#endif
         return -1;
+    }
+
+#ifdef GAZSI_SLOT_STATS
+    unsigned int occupied = atomicAdd((unsigned int *)&ring->occupied_slots, 1U) + 1U;
+    atomicMax((unsigned int *)&ring->peak_occupied_slots, occupied);
+#endif
 
     struct inference_ring_slot *slot = &ring->slots[index];
 
     cuda::atomic_ref<uint32_t, cuda::thread_scope_system>
         ready_ref(*(uint32_t *)&slot->ready);
-    ready_ref.store(UVM_STATUS_PROCESSING, cuda::memory_order_release);
+    ready_ref.store(UVM_STATUS_PROCESSING, cuda::memory_order_relaxed); /* ours: publish_slot() releases it */
 
-    *request_id = atomicAdd((unsigned long long *)&ring->next_request_id, 1);
+    *request_id = atomicAdd((unsigned long long *)&plane->next_request_id, 1);
     slot->request_id = *request_id;
     slot->len = 0;
     slot->record_count = 0;
@@ -340,4 +342,3 @@ __device__ int gpu_alloc_ring_slot(struct inference_ring_buffer *ring, uint64_t 
 
     return index;
 }
-

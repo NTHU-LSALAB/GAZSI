@@ -4,3 +4,15 @@ bench_dataplane
 test_tcp_hdr
 test_slot_claim
 ab_results/
+*.inc
+test_batch_overlap
+test_dispatch
+test_edge_cases
+test_model_wait
+test_network_overlap
+test_response_body
+test_wait_best
+test_wait_policy
+test_in_progress
+test_stage_trace
+test_batch_output

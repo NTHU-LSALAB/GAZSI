@@ -6,20 +6,25 @@
 #include "tensorrt.h"
 #include "ring_buffer.h"
 #include "gpu_pipeline.h"
+#include "stage_trace.h"
 #include <iostream>
 #include <time.h>
+#include <unistd.h>
 #include <fstream>
 #include <vector>
 #include <memory>
 #include <thread>
 #include <chrono>
 #include <sstream>
+#include <cstdlib>
 #include <cstring>  // for memset, memcpy (pinned memory optimization)
 #include "NvInfer.h"
 #include <cuda_runtime_api.h>
 
 // Buffer allocation uses MAX_OUTPUT_DIM (vocab_size for decoders); runtime uses model->embedding_dim
+#ifndef SEQUENCE_LENGTH /* input length the engine was built for */
 #define SEQUENCE_LENGTH 128
+#endif
 #define MAX_OUTPUT_DIM 32768
 #define NUM_CONTEXTS 4
 
@@ -198,11 +203,97 @@ struct TensorRT_Context {
     bool has_pooler_output;
     bool has_position_ids;
     bool output_has_seq_dim;
+    bool output_is_next_token;
     int embedding_dim;
+
+    // Official GPT-2 token decode metadata. Control data is loaded once on
+    // the host, then kept on the GPU; request/result payload never uses it on
+    // the CPU.
+    uint32_t *d_decode_offsets;
+    char *d_decode_bytes;
+    uint32_t decode_vocab_size;
+    uint32_t decode_bytes_size;
+
+    ~TensorRT_Context() {
+        if (d_decode_offsets != nullptr)
+            cudaFree(d_decode_offsets);
+        if (d_decode_bytes != nullptr)
+            cudaFree(d_decode_bytes);
+    }
 };
 
+struct GPT2DecodeHeader {
+    char magic[8];
+    uint32_t vocab_size;
+    uint32_t bytes_size;
+};
+
+static bool load_gpt2_decode_table(TensorRT_Context *model) {
+    const char *path = std::getenv("GAZSI_GPT2_DECODE_TABLE");
+    if (path == nullptr || path[0] == '\0') {
+        std::cerr << "[TensorRT] Error: next_token_id engine requires "
+                  << "GAZSI_GPT2_DECODE_TABLE" << std::endl;
+        return false;
+    }
+
+    std::ifstream file(path, std::ios::binary);
+    if (!file.good()) {
+        std::cerr << "[TensorRT] Error: cannot read GPT-2 decode table: "
+                  << path << std::endl;
+        return false;
+    }
+
+    GPT2DecodeHeader header = {};
+    file.read(reinterpret_cast<char *>(&header), sizeof(header));
+    static const char expected_magic[8] = {'G', 'Z', 'G', 'P', 'T', '2', 'D', '1'};
+    if (!file || std::memcmp(header.magic, expected_magic, sizeof(expected_magic)) != 0 ||
+        header.vocab_size != GAZSI_GPT2_VOCAB_SIZE || header.bytes_size == 0) {
+        std::cerr << "[TensorRT] Error: invalid GPT-2 decode table header" << std::endl;
+        return false;
+    }
+
+    std::vector<uint32_t> offsets((size_t)header.vocab_size + 1);
+    std::vector<char> bytes(header.bytes_size);
+    file.read(reinterpret_cast<char *>(offsets.data()),
+              (std::streamsize)(offsets.size() * sizeof(uint32_t)));
+    file.read(bytes.data(), (std::streamsize)bytes.size());
+    if (!file || offsets.front() != 0 || offsets.back() != header.bytes_size) {
+        std::cerr << "[TensorRT] Error: truncated GPT-2 decode table" << std::endl;
+        return false;
+    }
+    for (size_t i = 1; i < offsets.size(); i++) {
+        if (offsets[i] < offsets[i - 1] || offsets[i] > header.bytes_size) {
+            std::cerr << "[TensorRT] Error: corrupt GPT-2 decode offsets" << std::endl;
+            return false;
+        }
+    }
+
+    if (cudaMalloc(reinterpret_cast<void **>(&model->d_decode_offsets),
+                   offsets.size() * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void **>(&model->d_decode_bytes),
+                   bytes.size()) != cudaSuccess) {
+        std::cerr << "[TensorRT] Error: cannot allocate GPT-2 decode table on GPU"
+                  << std::endl;
+        return false;
+    }
+    if (cudaMemcpy(model->d_decode_offsets, offsets.data(),
+                   offsets.size() * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(model->d_decode_bytes, bytes.data(), bytes.size(),
+                   cudaMemcpyHostToDevice) != cudaSuccess) {
+        std::cerr << "[TensorRT] Error: cannot upload GPT-2 decode table" << std::endl;
+        return false;
+    }
+
+    model->decode_vocab_size = header.vocab_size;
+    model->decode_bytes_size = header.bytes_size;
+    std::cout << "[TensorRT] GPT-2 decode table loaded on GPU (vocab="
+              << header.vocab_size << ", bytes=" << header.bytes_size << ")"
+              << std::endl;
+    return true;
+}
+
 extern "C" TensorRT_Model_t* load_tensorrt_engine(const char* engine_path) {
-    Logger logger;
+    static Logger logger; /* TensorRT keeps a reference to it */
     std::ifstream file(engine_path, std::ios::binary);
     if (!file.good()) {
         std::cerr << "Error: Could not read engine file: " << engine_path << std::endl;
@@ -218,6 +309,10 @@ extern "C" TensorRT_Model_t* load_tensorrt_engine(const char* engine_path) {
     file.close();
 
     auto model = new TensorRT_Context();
+    model->d_decode_offsets = nullptr;
+    model->d_decode_bytes = nullptr;
+    model->decode_vocab_size = 0;
+    model->decode_bytes_size = 0;
     model->runtime.reset(nvinfer1::createInferRuntime(logger));
     if (!model->runtime) {
         std::cerr << "Error: Failed to create TensorRT Runtime." << std::endl;
@@ -245,6 +340,7 @@ extern "C" TensorRT_Model_t* load_tensorrt_engine(const char* engine_path) {
     model->has_pooler_output = false;
     model->has_position_ids = false;
     model->output_has_seq_dim = true;
+    model->output_is_next_token = false;
     model->output_tensor_name = "output";
     model->pooler_tensor_name = "";
     model->position_ids_name = "";
@@ -266,6 +362,15 @@ extern "C" TensorRT_Model_t* load_tensorrt_engine(const char* engine_path) {
         }
         std::cout << ")" << std::endl;
 
+        // The tokenizer always writes SEQUENCE_LENGTH IDs per request
+        if (strcmp(name, "input_ids") == 0 &&
+            (shape.nbDims != 2 || shape.d[1] != SEQUENCE_LENGTH)) {
+            std::cerr << "[TensorRT] Error: input_ids must have shape (batch, "
+                      << SEQUENCE_LENGTH << "); this server cannot use the engine" << std::endl;
+            delete model;
+            return nullptr;
+        }
+
         // Check for token_type_ids
         if (strcmp(name, "token_type_ids") == 0) {
             model->has_token_type_ids = true;
@@ -282,7 +387,17 @@ extern "C" TensorRT_Model_t* load_tensorrt_engine(const char* engine_path) {
 
         // Check for output tensor name
         if (mode == nvinfer1::TensorIOMode::kOUTPUT) {
-            if (strcmp(name, "last_hidden_state") == 0) {
+            if (strcmp(name, "next_token_id") == 0) {
+                if (model->engine->getTensorDataType(name) != nvinfer1::DataType::kINT64) {
+                    std::cerr << "[TensorRT] Error: next_token_id must be INT64" << std::endl;
+                    delete model;
+                    return nullptr;
+                }
+                model->output_tensor_name = "next_token_id";
+                model->output_is_next_token = true;
+                model->output_has_seq_dim = false;
+                model->embedding_dim = 1;
+            } else if (strcmp(name, "last_hidden_state") == 0) {
                 model->output_tensor_name = "last_hidden_state";
             } else if (strcmp(name, "output") == 0) {
                 model->output_tensor_name = "output";
@@ -291,15 +406,18 @@ extern "C" TensorRT_Model_t* load_tensorrt_engine(const char* engine_path) {
                 model->has_pooler_output = true;
                 model->pooler_tensor_name = name;
             }
+            // Shape of the bound output only: BERT also lists pooler_output (batch, dim)
+            const bool is_bound = (model->output_tensor_name == name);
             // Get output dim from shape (last dimension)
-            if (shape.nbDims >= 2) {
+            if (is_bound && !model->output_is_next_token && shape.nbDims >= 2) {
                 int dim = shape.d[shape.nbDims - 1];
                 if (dim > 0) {
                     model->embedding_dim = dim;
                 }
             }
             // Encoder: (batch, seq, dim) → 3D; Decoder: (batch, vocab) → 2D
-            model->output_has_seq_dim = (shape.nbDims >= 3);
+            if (is_bound && !model->output_is_next_token)
+                model->output_has_seq_dim = (shape.nbDims >= 3);
         }
     }
 
@@ -307,7 +425,13 @@ extern "C" TensorRT_Model_t* load_tensorrt_engine(const char* engine_path) {
               << ", has_token_type_ids=" << (model->has_token_type_ids ? "yes" : "no")
               << ", has_pooler=" << (model->has_pooler_output ? model->pooler_tensor_name : "no")
               << ", has_position_ids=" << (model->has_position_ids ? model->position_ids_name : "no")
+              << ", output_kind=" << (model->output_is_next_token ? "next_token_id" : "embedding")
               << ", embedding_dim=" << model->embedding_dim << std::endl;
+
+    if (model->output_is_next_token && !load_gpt2_decode_table(model)) {
+        delete model;
+        return nullptr;
+    }
 
     // Create Context Pool
     for (int i = 0; i < NUM_CONTEXTS; i++) {
@@ -359,7 +483,9 @@ extern "C" void simple_tokenize_and_infer_with_context(TensorRT_Model_t* model_p
 
         size_t input_size = SEQUENCE_LENGTH * sizeof(int64_t);
         int embed_dim = model->embedding_dim;
-        size_t output_size = embed_dim * sizeof(float);
+        size_t output_size = model->output_is_next_token
+            ? sizeof(int64_t)
+            : (size_t)embed_dim * sizeof(float);
 
         cudaStream_t stream = buffers.stream;
 
@@ -427,7 +553,8 @@ extern "C" void simple_tokenize_and_infer_with_context(TensorRT_Model_t* model_p
  *
  * There are deliberately NO pinned host staging buffers for input ids,
  * attention mask or output embeddings here. Their absence is what guarantees
- * no request or result payload crosses PCIe.
+ * no request or result payload crosses PCIe. The one exception is h_staging,
+ * which exists only while the GAZSI_HOST_STAGING ablation is switched on.
  */
 
 #define MAX_BATCH_SIZE 8
@@ -448,8 +575,17 @@ struct BatchBuffers {
     // (sequence length), not request or result payload.
     int64_t *h_position_ids;
 
-    // Dedicated stream
+    // Ablation only: input ids, attention mask, then one output vector per request.
+    // NULL unless host staging is enabled.
+    char *h_staging;
+
+    // Dedicated stream; both sets run the model on the same one
     cudaStream_t stream;
+
+    // Overlap only: the model of this set has ended, its inputs are ready
+    cudaEvent_t model_done, input_ready;
+    uint64_t start_ns;
+    int size;
 
     bool initialized;
 
@@ -459,54 +595,129 @@ struct BatchBuffers {
     bool graphs_ready;
 };
 
-static BatchBuffers g_batch_buffers = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                        nullptr, nullptr, nullptr, false,
-                                        {}, false};
+/*
+ * The second set exists only with batch overlap: while the model runs on one, the
+ * tokenizer fills the other. g_side_stream takes the short kernels next to the model.
+ */
+static BatchBuffers g_batch_buffers[2];
+static int g_batch_sets = 1;
+static cudaStream_t g_side_stream;
+
+extern "C" void enable_batch_overlap(void) {
+    g_batch_sets = 2;
+}
+
+static bool g_host_staging = false;
+static uint64_t g_staged_requests = 0, g_staged_d2h_bytes = 0, g_staged_h2d_bytes = 0;
+
+extern "C" void enable_host_staging(void) {
+    g_host_staging = true;
+}
+
+extern "C" void get_host_staging_totals(uint64_t* requests, uint64_t* d2h_bytes, uint64_t* h2d_bytes) {
+    *requests = g_staged_requests;
+    *d2h_bytes = g_staged_d2h_bytes;
+    *h2d_bytes = g_staged_h2d_bytes;
+}
+
+// One device -> pinned host -> device round trip, with the bytes accounted for.
+static int stage_through_host(void *d_buf, size_t h_offset, size_t width, size_t pitch, int rows,
+                              struct gazsi_stage_trace *trace) {
+    if (gazsi_launch_host_round_trip(d_buf, g_batch_buffers[0].h_staging + h_offset, width, pitch,
+                                     rows, g_batch_buffers[0].stream) != 0)
+        return -1;
+    g_staged_d2h_bytes += width * rows;
+    g_staged_h2d_bytes += width * rows;
+    if (trace && trace->cur) {
+        trace->cur->staged_d2h_bytes += width * rows;
+        trace->cur->staged_h2d_bytes += width * rows;
+    }
+    return 0;
+}
 
 // Initialize Batch Buffers (called once)
-static void init_batch_buffers() {
-    if (g_batch_buffers.initialized) return;
+static void init_batch_set(BatchBuffers &set) {
 
     size_t input_size = MAX_BATCH_SIZE * SEQUENCE_LENGTH * sizeof(int64_t);
     size_t output_size = MAX_BATCH_SIZE * SEQUENCE_LENGTH * MAX_OUTPUT_DIM * sizeof(float);
     size_t pooler_size = MAX_BATCH_SIZE * MAX_OUTPUT_DIM * sizeof(float);
 
     // GPU buffers
-    if (cudaMalloc(&g_batch_buffers.d_input_ids, input_size) != cudaSuccess ||
-        cudaMalloc(&g_batch_buffers.d_attention_mask, input_size) != cudaSuccess ||
-        cudaMalloc(&g_batch_buffers.d_token_type_ids, input_size) != cudaSuccess ||
-        cudaMalloc(&g_batch_buffers.d_output, output_size) != cudaSuccess ||
-        cudaMalloc(&g_batch_buffers.d_pooler_output, pooler_size) != cudaSuccess ||
-        cudaMalloc(&g_batch_buffers.d_position_ids, sizeof(int64_t)) != cudaSuccess ||
-        cudaMalloc(&g_batch_buffers.d_token_counts, MAX_BATCH_SIZE * sizeof(int32_t)) != cudaSuccess) {
+    if (cudaMalloc(&set.d_input_ids, input_size) != cudaSuccess ||
+        cudaMalloc(&set.d_attention_mask, input_size) != cudaSuccess ||
+        cudaMalloc(&set.d_token_type_ids, input_size) != cudaSuccess ||
+        cudaMalloc(&set.d_output, output_size) != cudaSuccess ||
+        cudaMalloc(&set.d_pooler_output, pooler_size) != cudaSuccess ||
+        cudaMalloc(&set.d_position_ids, sizeof(int64_t)) != cudaSuccess ||
+        cudaMalloc(&set.d_token_counts, MAX_BATCH_SIZE * sizeof(int32_t)) != cudaSuccess) {
         fprintf(stderr, "[BATCH] Failed to allocate GPU buffers\n");
         return;
     }
 
     // Initialize token_type_ids to 0
-    cudaMemset(g_batch_buffers.d_token_type_ids, 0, input_size);
-    cudaMemset(g_batch_buffers.d_token_counts, 0, MAX_BATCH_SIZE * sizeof(int32_t));
+    cudaMemset(set.d_token_type_ids, 0, input_size);
+    cudaMemset(set.d_token_counts, 0, MAX_BATCH_SIZE * sizeof(int32_t));
 
     // Pinned host memory for the position_ids scalar only
-    if (cudaHostAlloc(&g_batch_buffers.h_position_ids, sizeof(int64_t), cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc(&set.h_position_ids, sizeof(int64_t), cudaHostAllocDefault) != cudaSuccess) {
         fprintf(stderr, "[BATCH] Failed to allocate pinned position_ids\n");
         return;
     }
+    if (g_host_staging &&
+        cudaHostAlloc(&set.h_staging,
+                      2 * input_size + MAX_BATCH_SIZE * MAX_OUTPUT_DIM * sizeof(float),
+                      cudaHostAllocDefault) != cudaSuccess) {
+        fprintf(stderr, "[BATCH] Failed to allocate pinned staging buffer\n");
+        return;
+    }
 
-    // Stream
-    if (cudaStreamCreateWithFlags(&g_batch_buffers.stream, cudaStreamNonBlocking) != cudaSuccess) {
+    /*
+     * GPUNetIO keeps long-running RX/TX kernels resident while serving.  Put
+     * inference on the device's highest-priority stream so its short tokenizer
+     * and TensorRT kernels are admitted ahead of the persistent dataplane work.
+     * Lower numeric CUDA priorities are more important.
+     */
+    int least_priority = 0;
+    int greatest_priority = 0;
+    if (cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority) != cudaSuccess) {
+        fprintf(stderr, "[BATCH] Failed to query CUDA stream priority range\n");
+        return;
+    }
+    if (&set != &g_batch_buffers[0]) {
+        set.stream = g_batch_buffers[0].stream;
+    } else if (cudaStreamCreateWithPriority(&set.stream,
+                                     cudaStreamNonBlocking,
+                                     greatest_priority) != cudaSuccess) {
         fprintf(stderr, "[BATCH] Failed to create stream\n");
         return;
     }
 
-    g_batch_buffers.initialized = true;
-    fprintf(stderr, "[BATCH] Device-resident batch buffers initialized (max_batch=%d)\n", MAX_BATCH_SIZE);
+    if (g_batch_sets > 1 &&
+        (cudaEventCreateWithFlags(&set.model_done, cudaEventDisableTiming) != cudaSuccess ||
+         cudaEventCreateWithFlags(&set.input_ready, cudaEventDisableTiming) != cudaSuccess ||
+         (!g_side_stream && cudaStreamCreateWithPriority(&g_side_stream, cudaStreamNonBlocking,
+                                                         greatest_priority) != cudaSuccess))) {
+        fprintf(stderr, "[BATCH] Failed to create the overlap stream\n");
+        return;
+    }
+
+    set.initialized = true;
+    fprintf(stderr,
+            "[BATCH] Device-resident batch buffers initialized (max_batch=%d, "
+            "stream_priority=%d, range=%d..%d)\n",
+            MAX_BATCH_SIZE, greatest_priority, greatest_priority, least_priority);
+}
+
+static void init_batch_buffers() {
+    for (int i = 0; i < g_batch_sets; i++)
+        if (!g_batch_buffers[i].initialized)
+            init_batch_set(g_batch_buffers[i]);
 }
 
 // Bind engine tensors to the fixed device buffers for a given batch size.
 // Shapes and addresses are CPU-side context state, so this is done outside
 // any graph capture.
-static bool bind_tensors(TensorRT_Context* model, nvinfer1::IExecutionContext* context, int bs) {
+static bool bind_tensors(TensorRT_Context* model, nvinfer1::IExecutionContext* context, BatchBuffers &set, int bs) {
     nvinfer1::Dims input_dims;
     input_dims.nbDims = 2;
     input_dims.d[0] = bs;
@@ -518,22 +729,22 @@ static bool bind_tensors(TensorRT_Context* model, nvinfer1::IExecutionContext* c
         if (!context->setInputShape("token_type_ids", input_dims)) return false;
     }
 
-    context->setTensorAddress("input_ids", g_batch_buffers.d_input_ids);
-    context->setTensorAddress("attention_mask", g_batch_buffers.d_attention_mask);
+    context->setTensorAddress("input_ids", set.d_input_ids);
+    context->setTensorAddress("attention_mask", set.d_attention_mask);
     if (model->has_token_type_ids) {
-        context->setTensorAddress("token_type_ids", g_batch_buffers.d_token_type_ids);
+        context->setTensorAddress("token_type_ids", set.d_token_type_ids);
     }
     if (model->has_position_ids) {
-        g_batch_buffers.h_position_ids[0] = (int64_t)SEQUENCE_LENGTH;
-        if (cudaMemcpy(g_batch_buffers.d_position_ids, g_batch_buffers.h_position_ids,
+        set.h_position_ids[0] = (int64_t)SEQUENCE_LENGTH;
+        if (cudaMemcpy(set.d_position_ids, set.h_position_ids,
                        sizeof(int64_t), cudaMemcpyHostToDevice) != cudaSuccess) {
             return false;
         }
-        context->setTensorAddress(model->position_ids_name.c_str(), g_batch_buffers.d_position_ids);
+        context->setTensorAddress(model->position_ids_name.c_str(), set.d_position_ids);
     }
-    context->setTensorAddress(model->output_tensor_name.c_str(), g_batch_buffers.d_output);
+    context->setTensorAddress(model->output_tensor_name.c_str(), set.d_output);
     if (model->has_pooler_output && !model->pooler_tensor_name.empty()) {
-        context->setTensorAddress(model->pooler_tensor_name.c_str(), g_batch_buffers.d_pooler_output);
+        context->setTensorAddress(model->pooler_tensor_name.c_str(), set.d_pooler_output);
     }
     return true;
 }
@@ -556,22 +767,14 @@ static inline int output_stride(const TensorRT_Context* model) {
  * Prerequisite: init_batch_buffers(). Buffer addresses are fixed at init time
  * and baked into each graph.
  */
-extern "C" int init_cuda_graphs_device_resident(TensorRT_Model_t* model_ptr) {
-    auto* model = static_cast<TensorRT_Context*>(model_ptr);
-
-    if (!model || model->contexts.empty() || !model->contexts[0]) {
-        fprintf(stderr, "[CUDA_GRAPH] Error: model or context not ready\n");
-        return -1;
-    }
-
-    init_batch_buffers();
-    if (!g_batch_buffers.initialized) {
+static int capture_graphs(TensorRT_Context* model, BatchBuffers &set) {
+    if (!set.initialized) {
         fprintf(stderr, "[CUDA_GRAPH] Error: batch buffers not initialized\n");
         return -1;
     }
 
     auto* context = model->contexts[0].get();
-    cudaStream_t stream = g_batch_buffers.stream;
+    cudaStream_t stream = set.stream;
 
     // Determine max batch from engine profile
     auto max_shape = model->engine->getProfileShape("input_ids", 0, nvinfer1::OptProfileSelector::kMAX);
@@ -582,7 +785,7 @@ extern "C" int init_cuda_graphs_device_resident(TensorRT_Model_t* model_ptr) {
             engine_max_batch, graph_max_batch);
 
     for (int bs = 1; bs <= graph_max_batch; bs++) {
-        if (!bind_tensors(model, context, bs)) {
+        if (!bind_tensors(model, context, set, bs)) {
             fprintf(stderr, "[CUDA_GRAPH] Error: tensor binding failed for bs=%d\n", bs);
             return -1;
         }
@@ -614,7 +817,7 @@ extern "C" int init_cuda_graphs_device_resident(TensorRT_Model_t* model_ptr) {
             return -1;
         }
 
-        err = cudaGraphInstantiate(&g_batch_buffers.graph_exec[bs], graph, NULL, NULL, 0);
+        err = cudaGraphInstantiate(&set.graph_exec[bs], graph, NULL, NULL, 0);
         cudaGraphDestroy(graph);  // Original graph no longer needed
         if (err != cudaSuccess) {
             fprintf(stderr, "[CUDA_GRAPH] Error: cudaGraphInstantiate failed for bs=%d: %s\n",
@@ -625,8 +828,23 @@ extern "C" int init_cuda_graphs_device_resident(TensorRT_Model_t* model_ptr) {
         fprintf(stderr, "[CUDA_GRAPH] Captured inference-only graph for batch_size=%d\n", bs);
     }
 
-    g_batch_buffers.graphs_ready = true;
+    set.graphs_ready = true;
     fprintf(stderr, "[CUDA_GRAPH] All %d device-resident graphs captured successfully\n", graph_max_batch);
+    return 0;
+}
+
+extern "C" int init_cuda_graphs_device_resident(TensorRT_Model_t* model_ptr) {
+    auto* model = static_cast<TensorRT_Context*>(model_ptr);
+
+    if (!model || model->contexts.empty() || !model->contexts[0]) {
+        fprintf(stderr, "[CUDA_GRAPH] Error: model or context not ready\n");
+        return -1;
+    }
+
+    init_batch_buffers();
+    for (int i = 0; i < g_batch_sets; i++)
+        if (capture_graphs(model, g_batch_buffers[i]) != 0)
+            return -1;
     return 0;
 }
 
@@ -652,7 +870,7 @@ static bool check_same_device(const struct inference_payload_plane *plane) {
 
     cudaPointerAttributes pa, ta;
     if (cudaPointerGetAttributes(&pa, (const void *)plane) != cudaSuccess ||
-        cudaPointerGetAttributes(&ta, g_batch_buffers.d_input_ids) != cudaSuccess) {
+        cudaPointerGetAttributes(&ta, g_batch_buffers[0].d_input_ids) != cudaSuccess) {
         fprintf(stderr, "[BATCH] Error: cannot query device residency of payload/tensors\n");
         verdict = 0;
         return false;
@@ -674,12 +892,31 @@ static bool check_same_device(const struct inference_payload_plane *plane) {
     return true;
 }
 
-extern "C" int batch_infer_device_resident(TensorRT_Model_t* model_ptr,
-                                           struct inference_ring_buffer* ring,
-                                           struct inference_payload_plane* plane,
-                                           const struct gazsi_batch_item* d_items,
-                                           int batch_size,
-                                           long* out_elapsed_us) {
+static bool graph_replay_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *disable_graph = std::getenv("GAZSI_DISABLE_CUDA_GRAPH");
+        enabled = !(disable_graph != nullptr &&
+                    disable_graph[0] != '\0' &&
+                    std::strcmp(disable_graph, "0") != 0);
+        fprintf(stderr, "[BATCH] CUDA Graph replay %s\n",
+                enabled ? "enabled" : "disabled; using enqueueV3");
+    }
+    return enabled;
+}
+
+/* Overlap needs a graph per set: enqueueV3 would rebind the tensors of a running model */
+extern "C" int batch_overlap_ready(void) {
+    return g_batch_sets > 1 && graph_replay_enabled() &&
+           g_batch_buffers[0].graphs_ready && g_batch_buffers[1].graphs_ready;
+}
+
+/* First half of a batch: tokenizer and model. behind: another model run is still going on. */
+extern "C" int batch_submit_device_resident(TensorRT_Model_t* model_ptr,
+                                            struct inference_payload_plane* plane,
+                                            const struct gazsi_batch_item* d_items,
+                                            int batch_size, int set_index, int behind,
+                                            struct gazsi_stage_trace* trace) {
     auto* model = static_cast<TensorRT_Context*>(model_ptr);
 
     /*
@@ -687,7 +924,7 @@ extern "C" int batch_infer_device_resident(TensorRT_Model_t* model_ptr,
      * identical on every subsequent batch, so it is fatal. Only batch_size is
      * per-batch data and therefore recoverable.
      */
-    if (!model || !ring || !plane || !d_items || !out_elapsed_us) {
+    if (!model || !plane || !d_items) {
         fprintf(stderr, "[BATCH] FATAL: Invalid parameters\n");
         return GAZSI_INFER_ERR_FATAL;
     }
@@ -697,7 +934,7 @@ extern "C" int batch_infer_device_resident(TensorRT_Model_t* model_ptr,
     }
 
     init_batch_buffers();
-    if (!g_batch_buffers.initialized) {
+    if (!g_batch_buffers[set_index].initialized) {
         fprintf(stderr, "[BATCH] FATAL: Batch buffers not initialized (CUDA allocation)\n");
         return GAZSI_INFER_ERR_FATAL;
     }
@@ -710,18 +947,38 @@ extern "C" int batch_infer_device_resident(TensorRT_Model_t* model_ptr,
 
     try {
         auto* context = model->contexts[0].get();
-        cudaStream_t stream = g_batch_buffers.stream;
+        BatchBuffers &set = g_batch_buffers[set_index];
+        cudaStream_t stream = set.stream;
 
-        uint64_t t_start = monotonic_ns();
+        gazsi_stage_cpu(trace, GAZSI_CPU_SUBMIT);
+        gazsi_stage_gpu(trace, GAZSI_GPU_BEGIN, stream);
+
+        set.start_ns = monotonic_ns();
+        set.size = batch_size;
 
         /* 1. Tokenize device-resident request bytes straight into the engine inputs */
         if (gazsi_launch_tokenize(plane, d_items, batch_size,
-                                  g_batch_buffers.d_input_ids,
-                                  g_batch_buffers.d_attention_mask,
-                                  g_batch_buffers.d_token_counts,
-                                  SEQUENCE_LENGTH, stream) != 0) {
+                                  set.d_input_ids,
+                                  set.d_attention_mask,
+                                  set.d_token_counts,
+                                  SEQUENCE_LENGTH, behind ? g_side_stream : stream) != 0) {
             fprintf(stderr, "[BATCH] FATAL: tokenizer launch failed\n");
             return GAZSI_INFER_ERR_FATAL;
+        }
+        gazsi_stage_gpu(trace, GAZSI_GPU_INPUT_READY, stream);
+        if (behind) {
+            CUDA_CHECK(cudaEventRecord(set.input_ready, g_side_stream));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, set.input_ready, 0));
+        }
+
+        if (g_host_staging) {
+            const size_t in_bytes = (size_t)batch_size * SEQUENCE_LENGTH * sizeof(int64_t);
+            if (stage_through_host(set.d_input_ids, 0,
+                                   in_bytes, in_bytes, 1, trace) != 0 ||
+                stage_through_host(set.d_attention_mask, in_bytes,
+                                   in_bytes, in_bytes, 1, trace) != 0)
+                return GAZSI_INFER_ERR_FATAL;
+            g_staged_requests += batch_size;
         }
 
         /*
@@ -732,10 +989,14 @@ extern "C" int batch_infer_device_resident(TensorRT_Model_t* model_ptr,
          * kernel cannot start an inference. Only the trigger is on the host —
          * every tensor involved stays in device memory.
          */
-        if (g_batch_buffers.graphs_ready && g_batch_buffers.graph_exec[batch_size]) {
-            CUDA_CHECK(cudaGraphLaunch(g_batch_buffers.graph_exec[batch_size], stream));
+        gazsi_stage_gpu(trace, GAZSI_GPU_MODEL_BEGIN, stream);
+        gazsi_stage_cpu(trace, GAZSI_CPU_MODEL_CALL);
+
+        if (graph_replay_enabled() && set.graphs_ready &&
+            set.graph_exec[batch_size]) {
+            CUDA_CHECK(cudaGraphLaunch(set.graph_exec[batch_size], stream));
         } else {
-            if (!bind_tensors(model, context, batch_size)) {
+            if (!bind_tensors(model, context, set, batch_size)) {
                 fprintf(stderr, "[BATCH] FATAL: tensor binding failed\n");
                 return GAZSI_INFER_ERR_FATAL;
             }
@@ -744,26 +1005,137 @@ extern "C" int batch_infer_device_resident(TensorRT_Model_t* model_ptr,
                 return GAZSI_INFER_ERR_FATAL;
             }
         }
+        gazsi_stage_cpu(trace, GAZSI_CPU_MODEL_RETURN);
+        gazsi_stage_gpu(trace, GAZSI_GPU_MODEL_END, stream);
+        if (g_batch_sets > 1)
+            CUDA_CHECK(cudaEventRecord(set.model_done, stream));
+        return GAZSI_INFER_OK;
+
+    } catch (const std::exception& e) {
+        /*
+         * The only throw sites reachable from here are CUDA_CHECK (graph
+         * launch, stream sync) and TensorRT itself. Both leave the context in
+         * a state the next batch cannot recover from.
+         */
+        fprintf(stderr, "[BATCH] FATAL: Exception: %s\n", e.what());
+        return GAZSI_INFER_ERR_FATAL;
+    }
+}
+
+/*
+ * Wait for the model without keeping a core busy: sleep until shortly before the time the
+ * last batch of this size took, then spin. The sleep comes in steps, so a batch that ends
+ * early is noticed one step late at most.
+ */
+#define SPIN_BEFORE_END_NS 300000
+#define SLEEP_STEP_US 100
+static bool g_spin_wait = false;
+static uint64_t g_model_ns[MAX_BATCH_SIZE + 1]; /* last batch of each size, 0 = none yet */
+
+extern "C" void enable_spin_wait(void) {
+    g_spin_wait = true;
+}
+
+static bool model_end_is_far(const BatchBuffers &set) {
+    return !g_spin_wait &&
+           monotonic_ns() - set.start_ns + SLEEP_STEP_US * 1000 + SPIN_BEFORE_END_NS < g_model_ns[set.size];
+}
+
+extern "C" void batch_model_pause(int set_index) {
+    if (model_end_is_far(g_batch_buffers[set_index]))
+        usleep(SLEEP_STEP_US);
+    else
+        __asm__ __volatile__("pause" ::: "memory");
+}
+
+/* 1 = the model of this batch has ended, 0 = it runs, -1 = CUDA failed */
+extern "C" int batch_model_done(int set_index) {
+    cudaError_t err = cudaEventQuery(g_batch_buffers[set_index].model_done);
+    return err == cudaSuccess ? 1 : err == cudaErrorNotReady ? 0 : -1;
+}
+
+/* Second half: responses. followed: the next batch is already queued behind this one. */
+extern "C" int batch_finish_device_resident(TensorRT_Model_t* model_ptr,
+                                            struct inference_ring_buffer* ring,
+                                            struct inference_payload_plane* plane,
+                                            const struct gazsi_batch_item* d_items,
+                                            int batch_size, int set_index, int followed,
+                                            long* out_elapsed_us,
+                                            struct gazsi_stage_trace* trace) {
+    auto* model = static_cast<TensorRT_Context*>(model_ptr);
+
+    if (!model || !ring || !plane || !d_items || !out_elapsed_us) {
+        fprintf(stderr, "[BATCH] FATAL: Invalid parameters\n");
+        return GAZSI_INFER_ERR_FATAL;
+    }
+
+    try {
+        BatchBuffers &set = g_batch_buffers[set_index];
+        cudaStream_t stream = set.stream;
 
         /*
          * 3. Sync: makes the output tensor visible device-wide before the
          *    formatter reads it, and pins down the inference time that goes
          *    into the response body.
          */
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (followed) {
+            CUDA_CHECK(cudaEventSynchronize(set.model_done));
+        } else {
+            while (model_end_is_far(set) && cudaStreamQuery(stream) == cudaErrorNotReady)
+                usleep(SLEEP_STEP_US);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
 
-        long elapsed_us = (long)((monotonic_ns() - t_start) / 1000ULL);
+        uint64_t now_ns = monotonic_ns();
+        g_model_ns[batch_size] = now_ns - set.start_ns;
+        long elapsed_us = (long)((now_ns - set.start_ns) / 1000ULL);
+        if (followed) {
+            /* The next batch has the model from here on; the rest goes next to it */
+            g_batch_buffers[1 - set_index].start_ns = now_ns;
+            stream = g_side_stream;
+        }
+        gazsi_stage_cpu(trace, GAZSI_CPU_MODEL_SYNC);
+        /* No model runs: TX may start now, to be there when the responses are written */
+        if (!followed)
+            __atomic_store_n(&ring->batch_running, 0, __ATOMIC_RELEASE);
+
+        if (g_host_staging) {
+            /* One vector per request, as the host-path baseline moves, or one token id */
+            const size_t width = model->output_is_next_token
+                ? sizeof(int64_t) : model->embedding_dim * sizeof(float);
+            const size_t pitch = model->output_is_next_token
+                ? sizeof(int64_t) : output_stride(model) * sizeof(float);
+            if (width > MAX_OUTPUT_DIM * sizeof(float) ||
+                stage_through_host(set.d_output,
+                                   2 * (size_t)MAX_BATCH_SIZE * SEQUENCE_LENGTH * sizeof(int64_t),
+                                   width, pitch, batch_size, trace) != 0)
+                return GAZSI_INFER_ERR_FATAL;
+        }
+        gazsi_stage_gpu(trace, GAZSI_GPU_FORMAT_BEGIN, stream);
 
         /* 4. Format the response bytes in place, in device memory */
-        if (gazsi_launch_format_results(ring, plane, d_items, batch_size,
-                                       (const float *)g_batch_buffers.d_output,
-                                       g_batch_buffers.d_token_counts,
-                                       model->embedding_dim,
-                                       output_stride(model),
-                                       elapsed_us, stream) != 0) {
+        int format_rc;
+        if (model->output_is_next_token) {
+            format_rc = gazsi_launch_format_next_tokens(
+                ring, plane, d_items, batch_size,
+                (const int64_t *)set.d_output,
+                set.d_token_counts,
+                model->d_decode_offsets, model->decode_vocab_size,
+                model->d_decode_bytes, model->decode_bytes_size,
+                elapsed_us, stream);
+        } else {
+            format_rc = gazsi_launch_format_results(
+                ring, plane, d_items, batch_size,
+                (const float *)set.d_output,
+                set.d_token_counts,
+                model->embedding_dim, output_stride(model),
+                elapsed_us, stream);
+        }
+        if (format_rc != 0) {
             fprintf(stderr, "[BATCH] FATAL: result formatter launch failed\n");
             return GAZSI_INFER_ERR_FATAL;
         }
+        gazsi_stage_gpu(trace, GAZSI_GPU_FORMAT_END, stream);
 
         /*
          * 5. Sync before returning. The caller publishes RESULT_READY next,
@@ -771,6 +1143,7 @@ extern "C" int batch_infer_device_resident(TensorRT_Model_t* model_ptr,
          *    kernel can observe that state change.
          */
         CUDA_CHECK(cudaStreamSynchronize(stream));
+        gazsi_stage_cpu(trace, GAZSI_CPU_FORMAT_SYNC);
 
         *out_elapsed_us = elapsed_us;
         return GAZSI_INFER_OK;
@@ -784,4 +1157,18 @@ extern "C" int batch_infer_device_resident(TensorRT_Model_t* model_ptr,
         fprintf(stderr, "[BATCH] FATAL: Exception: %s\n", e.what());
         return GAZSI_INFER_ERR_FATAL;
     }
+}
+
+extern "C" int batch_infer_device_resident(TensorRT_Model_t* model_ptr,
+                                           struct inference_ring_buffer* ring,
+                                           struct inference_payload_plane* plane,
+                                           const struct gazsi_batch_item* d_items,
+                                           int batch_size,
+                                           long* out_elapsed_us,
+                                           struct gazsi_stage_trace* trace) {
+    int rc = batch_submit_device_resident(model_ptr, plane, d_items, batch_size, 0, 0, trace);
+
+    return rc != GAZSI_INFER_OK ? rc
+        : batch_finish_device_resident(model_ptr, ring, plane, d_items, batch_size, 0, 0,
+                                       out_elapsed_us, trace);
 }

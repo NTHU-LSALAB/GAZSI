@@ -40,6 +40,9 @@
 #define WARP_FULL_MASK 0xFFFFFFFF
 #define MAX_PORT_STR_LEN 128 /* Maximal length of port name */
 #define MAX_QUEUES 4
+#ifndef TX_QUEUES
+#define TX_QUEUES 4 /* send queues, one warp each: answers of a batch leave side by side, whatever the number of receive queues */
+#endif
 #define MAX_PKT_NUM 65536
 #define MAX_PKT_SIZE 8192
 #define MAX_RX_NUM_PKTS_HTTP 64
@@ -64,7 +67,9 @@ enum http_page_get {
 	HTTP_GET_INDEX = 0, /* HTML index page */
 	HTTP_GET_CONTACTS,  /* HTML contact page */
 	HTTP_GET_INFERENCE, /* Inference request with parameters */
-	HTTP_GET_NOT_FOUND  /* HTML not found page */
+	HTTP_GET_NOT_FOUND, /* HTML not found page */
+	HTTP_REJECTED,      /* No page: the HTTP status in slot->len, then close */
+	HTTP_ACK_ONLY       /* No page: acknowledge the part of a request that has arrived */
 };
 
 #endif /* GPU_PKT_DEFINES_H */

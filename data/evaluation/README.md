@@ -10,7 +10,7 @@ The study folders below contain the updated GAZSI measurements. Each folder incl
 | [xlio](xlio/) | Host-side network acceleration | [CSV](xlio/run_measurements.csv) | [CSV](xlio/summary_ci95.csv) |
 | [models](models/) | GPT-2, GPT-2-Large and Qwen2.5-1.5B | [CSV](models/run_measurements.csv) | [CSV](models/summary_ci95.csv) |
 | [qwen3b](qwen3b/) | Qwen2.5-3B | [CSV](qwen3b/run_measurements.csv) | [CSV](qwen3b/summary_ci95.csv) |
-| [builds](builds/) | BERT-base checks on builds B and C | [CSV](builds/run_measurements.csv) | [CSV](builds/summary_ci95.csv) |
+| [builds](builds/) | Additional BERT-base consistency checks | [CSV](builds/run_measurements.csv) | [CSV](builds/summary_ci95.csv) |
 | [pcie](pcie/) | PCIe traffic and throughput | [CSV](pcie/run_measurements.csv) | [CSV](pcie/summary_ci95.csv) |
 | [packet-io](packet-io/) | Packet handling with and without inference | [CSV](packet-io/run_measurements.csv) | [CSV](packet-io/summary_ci95.csv) |
 | [nsprobe](nsprobe/) | Tensor copies and kernel profiling | [CSV](nsprobe/run_measurements.csv) | [CSV](nsprobe/summary_ci95.csv) |
@@ -30,7 +30,7 @@ Use `mean_ms` for both services at the same model and concurrency. Compute the p
 
 - **BERT-base with host pipelining.** In [main](main/), select `series=pipeline` for both services. Compare GAZSI with `policy=adaptive` against the host with `policy=max8-pipe2`. This gives reductions of 35.1%, 31.2% and 15.9% at 2, 4 and 8 concurrent requests. Keep these measurements separate from the main sweep, which has no series field.
 - **Decoder models.** In [models](models/) and [qwen3b](qwen3b/), compare GAZSI with `policy=adaptive` against the host with `policy=max8`. Each request predicts one token. The host immediately submits up to eight ready requests. Triton uses its own tensor interface and serves as a separate reference.
-- **BERT-base across builds.** Compare [builds](builds/) with the adaptive GAZSI rows in [main](main/) without the series field. A identifies the primary BERT-base build, B the build for GPT-2, GPT-2-Large and Qwen2.5-1.5B, and C the build for Qwen2.5-3B. The later two builds were also tested on BERT-base at all six loads.
+- **Consistency checks.** The [additional BERT-base runs](builds/) check the consistency of the measurements. The primary results use the [main series](main/).
 
 ## Interpreting the tables
 

@@ -30,18 +30,20 @@
  * publishes the data plane BEFORE the control plane, and every consumer
  * acquires the control plane before touching the data plane:
  *
- *   GPU RX  : store request bytes (device) -> release-store ready=PARAM_READY
- *             (thread_scope_system) -> release-push request_queue
- *   Host    : acquire-CAS ready PARAM_READY->PROCESSING. The acquire
- *             synchronises-with the GPU release, so the payload writes
- *             happen-before the host's subsequent kernel launches, and
+ *   GPU RX  : store request bytes (device), count the request, store
+ *             ready=PARAM_READY -> release-push request_queue
+ *             (thread_scope_system). The one release at the end covers all
+ *             before it; each one waits for a round trip over PCIe.
+ *   Host    : acquire-pop request_queue -> CAS ready PARAM_READY->PROCESSING.
+ *             The acquire synchronises-with the GPU release, so the payload
+ *             writes happen-before the host's subsequent kernel launches, and
  *             therefore happen-before those kernels' reads.
  *   GPU     : tokenize -> enqueueV3 -> format, all ordered on one CUDA stream.
  *   Host    : cudaStreamSynchronize (the format kernel's device writes are
  *             now visible device-wide) -> release-store ready=RESULT_READY
  *             -> release-push response_queue. The sync MUST precede the
  *             release-store, otherwise TX could read a half-written response.
- *   GPU TX  : acquire-pop response_queue -> acquire-CAS ready -> read response
+ *   GPU TX  : acquire-pop response_queue -> CAS ready -> read response
  *             bytes (device) -> assemble packet.
  */
 
@@ -49,6 +51,7 @@
 #define IMPROVED_INFERENCE_UVM_H
 
 #include <stdint.h>
+#include "conn_opens.h"
 
 #if defined(__cplusplus)
 #define GAZSI_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
@@ -59,7 +62,11 @@
 /* Ring Buffer size - 128 performs better than 256 in testing */
 #define INFERENCE_RING_SIZE 256
 
-#define IQ_CAPACITY 512
+/*
+ * A thread that has taken a position in an index queue must get to its entry before the
+ * others have gone once around. One RX slice on four queues can take more than 512 positions.
+ */
+#define IQ_CAPACITY 2048
 #define IQ_MASK     (IQ_CAPACITY - 1)
 #define IQ_EMPTY    (-1)   /* Sentinel: slot entry not yet written */
 
@@ -110,6 +117,31 @@ GAZSI_STATIC_ASSERT(sizeof(struct record_entry) == 24, "record_entry must stay 2
 #define GAZSI_RESPONSE_MAX     900
 #define GAZSI_TOKENIZE_MAX     512
 
+/*
+ * Lock-free SPSC/MPSC index queue (Q2 optimization)
+ *
+ * Replaces O(N) slot scanning with O(1) FIFO notification.
+ * Three actors push/pop slot indices through dedicated queues
+ * instead of scanning all 128 slots to find target state.
+ *
+ * Memory ordering:
+ *   GPU side: cuda::atomic_ref<T, cuda::thread_scope_system>
+ *   CPU side: __atomic_* builtins with __ATOMIC_ACQUIRE / __ATOMIC_RELEASE
+ *
+ * Push: FAA(tail) → get position → spin until entry == IQ_EMPTY → store value
+ * Pop:  head != tail → CAS(head) → get position → spin until entry != IQ_EMPTY → store IQ_EMPTY
+ *
+ * No position may be added to by the CPU and the GPU both: over PCIe their additions
+ * are not atomic to each other.
+ */
+struct index_queue {
+    volatile uint32_t head __attribute__((aligned(128)));
+    char pad_h[124];
+    volatile uint32_t tail __attribute__((aligned(128)));
+    char pad_t[124];
+    volatile int32_t entries[IQ_CAPACITY] __attribute__((aligned(128)));
+};
+
 /* Device-only payload slot. Never dereferenced by host code. */
 struct inference_payload_slot {
     char request[GAZSI_REQUEST_BYTES];
@@ -118,22 +150,15 @@ struct inference_payload_slot {
 
 struct inference_payload_plane {
     struct inference_payload_slot slots[INFERENCE_RING_SIZE];
-};
 
-#define GPU_CONN_TABLE_SIZE 256
-
-struct gpu_conn_state {
-    volatile uint32_t active;
-    volatile uint32_t conn_hash;
-    volatile uint32_t sent_seq;
-    volatile uint32_t recv_ack;
-    volatile uint32_t cwnd;
-    volatile uint32_t ssthresh;
-    volatile uint32_t expected_seq;
-    volatile uint32_t dup_ack_count;
-    volatile uint32_t reorder_seq[4];
-    volatile uint32_t reorder_len[4];
-    volatile uint32_t reorder_count;
+    /*
+     * Slots nobody uses. GPU TX puts them back after the send and GPU RX takes them for the
+     * next request, so the queue is in GPU memory: over PCIe each take was 15 us, and 40
+     * with several requests at once. The CPU never frees a slot; one it cannot use goes to
+     * TX with a refusal.
+     */
+    struct index_queue free_pool;
+    volatile uint64_t next_request_id;
 };
 
 /*
@@ -192,28 +217,6 @@ GAZSI_STATIC_ASSERT(sizeof(struct inference_ring_slot) == 256,
                     "control slot must stay 256B (2 cache lines)");
 
 /*
- * Lock-free SPSC/MPSC index queue (Q2 optimization)
- *
- * Replaces O(N) slot scanning with O(1) FIFO notification.
- * Three actors push/pop slot indices through dedicated queues
- * instead of scanning all 128 slots to find target state.
- *
- * Memory ordering:
- *   GPU side: cuda::atomic_ref<T, cuda::thread_scope_system>
- *   CPU side: __atomic_* builtins with __ATOMIC_ACQUIRE / __ATOMIC_RELEASE
- *
- * Push: FAA(tail) → get position → CAS(entry, IQ_EMPTY, value)
- * Pop:  FAA(head) → get position → spin until entry != IQ_EMPTY → exchange to IQ_EMPTY
- */
-struct index_queue {
-    volatile uint32_t head __attribute__((aligned(128)));
-    char pad_h[124];
-    volatile uint32_t tail __attribute__((aligned(128)));
-    char pad_t[124];
-    volatile int32_t entries[IQ_CAPACITY] __attribute__((aligned(128)));
-};
-
-/*
  * Clock sync info for GPU/CPU clock conversion
  */
 struct clock_sync_info {
@@ -229,27 +232,47 @@ struct clock_sync_info {
 struct inference_ring_buffer {
     struct inference_ring_slot slots[INFERENCE_RING_SIZE];
     volatile uint32_t head;    /* Producer (GPU) write position */
-    volatile uint64_t next_request_id;
 
     volatile uint32_t batch_epoch;
     char batch_padding[108];              /* Pad head group to full 128-byte cache line */
 
-    /* Isolated cache line: GPU atomicAdd, CPU atomic_load/fetch_sub */
+    /* Isolated cache line: requests published, GPU atomicAdd only (CPU reads) */
     volatile uint32_t pending_count __attribute__((aligned(128)));
     char pending_padding[124];
 
     /*
+     * Live admission telemetry.  These counters describe the production TCP
+     * allocator path, not the allocator microbenchmark.  The slot-pressure
+     * binary is separate from every headline binary because even lightweight
+     * mapped-memory atomics can perturb performance.  The GPU side therefore
+     * updates them only when built with -DGAZSI_SLOT_STATS; nothing but the
+     * GAZSI_SLOT_TRACE log reads them.
+     */
+    volatile uint64_t admission_attempts __attribute__((aligned(128)));
+    volatile uint64_t admission_rejections __attribute__((aligned(128)));
+    volatile uint64_t completed_slots __attribute__((aligned(128)));
+    volatile uint32_t occupied_slots __attribute__((aligned(128)));
+    volatile uint32_t peak_occupied_slots __attribute__((aligned(128)));
+
+    /*
      * Q2: O(1) FIFO notification queues (replace O(N) slot scanning)
      *
-     * free_pool:      GPU TX pushes after send → GPU RX pops for allocation
+     * (free_pool, GPU TX to GPU RX, is in the payload plane)
      * request_queue:  GPU RX pushes after data write → CPU pops for inference
      * response_queue: CPU pushes after result write → GPU TX pops for response
      */
-    struct index_queue free_pool      __attribute__((aligned(128)));
     struct index_queue request_queue   __attribute__((aligned(128)));
     struct index_queue response_queue  __attribute__((aligned(128)));
+    /* refused requests: GPU RX pushes, GPU TX pops; the CPU only looks if any wait */
+    struct index_queue reject_queue    __attribute__((aligned(128)));
 
-    struct gpu_conn_state conn_table[GPU_CONN_TABLE_SIZE] __attribute__((aligned(128)));
+    /* The CPU sets it while the model runs: a TX slice with nothing to send leaves the GPU */
+    volatile uint32_t batch_running    __attribute__((aligned(128)));
+    /* The CPU sets it when a batch starts: the RX slice that is still running leaves the GPU */
+    volatile uint32_t rx_leave;
+
+    /* CPU writes at SYN, FIN and RST; the GPU reads it for requests in several segments */
+    struct conn_open conn_opens[CONN_OPENS] __attribute__((aligned(128)));
 
     struct clock_sync_info clock_sync;
 };
@@ -270,10 +293,6 @@ extern "C" {
 
 /* Initialize Ring Buffer. Returns pointer, NULL on failure */
 struct inference_ring_buffer* init_inference_ring_buffer(int doca_gpu_id);
-
-void gpu_conn_table_init_entry(struct inference_ring_buffer *ring,
-                               uint32_t conn_hash, uint32_t sent_seq, uint32_t recv_ack);
-void gpu_conn_table_clear_entry(struct inference_ring_buffer *ring, uint32_t conn_hash);
 
 /* Set inference result notification semaphore (CPU-side, for notifying GPU after writing result) */
 void set_inference_semaphore_cpu(struct doca_gpu_semaphore *sem_cpu);
@@ -308,9 +327,13 @@ struct inference_payload_plane *get_payload_plane_device(void);
  */
 int publish_inference_result(struct inference_ring_buffer *ring_gpu, uint32_t slot_index);
 
+/* Host: put every slot in the pool of a new plane. Returns 0, or -1 if the copy failed */
+int gazsi_fill_free_pool(struct inference_payload_plane *plane);
+
 /* GPU-side slot allocation. Returns slot index, -1 if ring buffer is full */
 #ifdef __CUDACC__
-__device__ int gpu_alloc_ring_slot(struct inference_ring_buffer *ring, uint64_t *request_id);
+__device__ int gpu_alloc_ring_slot(struct inference_ring_buffer *ring, struct inference_payload_plane *plane,
+                                   uint64_t *request_id);
 
 /* GPU-side FIFO queue operations (thread_scope_system atomics) */
 __device__ int  gpu_iq_pop(struct index_queue *q);

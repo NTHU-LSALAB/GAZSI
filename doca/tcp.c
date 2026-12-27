@@ -14,6 +14,81 @@
 
 DOCA_LOG_REGISTER(GPUNET_TCP);
 
+/* One send queue, for one warp of the HTTP server kernel. What is there after a failure is left to destroy_tcp_queues() */
+static doca_error_t create_send_queue(struct txq_http_queues *http_queues, uint32_t idx, struct doca_pe *pe,
+				      doca_eth_txq_gpu_event_error_send_packet_cb_t event_error_send_packet_cb)
+{
+	doca_error_t result;
+
+	result = doca_eth_txq_create(http_queues->ddev,
+				     MAX_SQ_DESCR_NUM,
+				     &(http_queues->eth_txq_cpu[idx]));
+	if (result != DOCA_SUCCESS) {
+		DOCA_LOG_ERR("Failed doca_eth_txq_create: %s", doca_error_get_descr(result));
+		return DOCA_ERROR_BAD_STATE;
+	}
+
+	result = doca_eth_txq_set_l3_chksum_offload(http_queues->eth_txq_cpu[idx], 1);
+	if (result != DOCA_SUCCESS) {
+		DOCA_LOG_ERR("Failed to set eth_txq l3 offloads: %s", doca_error_get_descr(result));
+		return DOCA_ERROR_BAD_STATE;
+	}
+
+	result = doca_eth_txq_set_l4_chksum_offload(http_queues->eth_txq_cpu[idx], 1);
+	if (result != DOCA_SUCCESS) {
+		DOCA_LOG_ERR("Failed to set eth_txq l3 offloads: %s", doca_error_get_descr(result));
+		return DOCA_ERROR_BAD_STATE;
+	}
+
+	http_queues->eth_txq_ctx[idx] = doca_eth_txq_as_doca_ctx(http_queues->eth_txq_cpu[idx]);
+	if (http_queues->eth_txq_ctx[idx] == NULL) {
+		DOCA_LOG_ERR("Failed doca_eth_txq_as_doca_ctx: %s", doca_error_get_descr(result));
+		return DOCA_ERROR_BAD_STATE;
+	}
+
+	result = doca_ctx_set_datapath_on_gpu(http_queues->eth_txq_ctx[idx], http_queues->gpu_dev);
+	if (result != DOCA_SUCCESS) {
+		DOCA_LOG_ERR("Failed doca_ctx_set_datapath_on_gpu: %s", doca_error_get_descr(result));
+		return DOCA_ERROR_BAD_STATE;
+	}
+
+	if (pe != NULL) {
+		union doca_data event_user_data = {.u64 = idx};
+
+		result =
+			doca_eth_txq_gpu_event_error_send_packet_register(http_queues->eth_txq_cpu[idx],
+									  event_error_send_packet_cb,
+									  event_user_data);
+		if (result != DOCA_SUCCESS) {
+			DOCA_LOG_ERR("Unable to set DOCA progress engine callback: %s",
+				     doca_error_get_descr(result));
+				return DOCA_ERROR_BAD_STATE;
+		}
+
+		result = doca_pe_connect_ctx(pe, http_queues->eth_txq_ctx[idx]);
+		if (result != DOCA_SUCCESS) {
+			DOCA_LOG_ERR("Unable to set DOCA progress engine to DOCA Eth Txq: %s",
+				     doca_error_get_descr(result));
+				return DOCA_ERROR_BAD_STATE;
+		}
+	}
+
+	result = doca_ctx_start(http_queues->eth_txq_ctx[idx]);
+	if (result != DOCA_SUCCESS) {
+		DOCA_LOG_ERR("Failed doca_ctx_start: %s", doca_error_get_descr(result));
+		return DOCA_ERROR_BAD_STATE;
+	}
+
+	result = doca_eth_txq_get_gpu_handle(http_queues->eth_txq_cpu[idx],
+					     &(http_queues->eth_txq_gpu[idx]));
+	if (result != DOCA_SUCCESS) {
+		DOCA_LOG_ERR("Failed doca_eth_txq_get_gpu_handle: %s", doca_error_get_descr(result));
+		return DOCA_ERROR_BAD_STATE;
+	}
+
+	return DOCA_SUCCESS;
+}
+
 doca_error_t create_tcp_queues(struct rxq_tcp_queues *tcp_queues,
 			       struct doca_flow_port *df_port,
 			       struct doca_gpu *gpu_dev,
@@ -27,7 +102,6 @@ doca_error_t create_tcp_queues(struct rxq_tcp_queues *tcp_queues,
 {
 	doca_error_t result;
 	uint32_t cyclic_buffer_size = 0;
-	union doca_data event_user_data[MAX_QUEUES] = {0};
 
 	if (tcp_queues == NULL || df_port == NULL || gpu_dev == NULL || ddev == NULL || queue_num == 0 ||
 	    sem_num == 0 || (http_server && http_queues == NULL)) {
@@ -408,84 +482,18 @@ doca_error_t create_tcp_queues(struct rxq_tcp_queues *tcp_queues,
 				DOCA_LOG_INFO("Created sem_request: %d items for GPU to CPU notification",
 					      INFERENCE_RING_SIZE);
 			}
-
-			result = doca_eth_txq_create(http_queues->ddev,
-						     MAX_SQ_DESCR_NUM,
-						     &(http_queues->eth_txq_cpu[idx]));
-			if (result != DOCA_SUCCESS) {
-				DOCA_LOG_ERR("Failed doca_eth_txq_create: %s", doca_error_get_descr(result));
-				destroy_tcp_queues(tcp_queues, http_server, http_queues);
-				return DOCA_ERROR_BAD_STATE;
-			}
-
-			result = doca_eth_txq_set_l3_chksum_offload(http_queues->eth_txq_cpu[idx], 1);
-			if (result != DOCA_SUCCESS) {
-				DOCA_LOG_ERR("Failed to set eth_txq l3 offloads: %s", doca_error_get_descr(result));
-				destroy_tcp_queues(tcp_queues, http_server, http_queues);
-				return DOCA_ERROR_BAD_STATE;
-			}
-
-			result = doca_eth_txq_set_l4_chksum_offload(http_queues->eth_txq_cpu[idx], 1);
-			if (result != DOCA_SUCCESS) {
-				DOCA_LOG_ERR("Failed to set eth_txq l3 offloads: %s", doca_error_get_descr(result));
-				destroy_tcp_queues(tcp_queues, http_server, http_queues);
-				return DOCA_ERROR_BAD_STATE;
-			}
-
-			http_queues->eth_txq_ctx[idx] = doca_eth_txq_as_doca_ctx(http_queues->eth_txq_cpu[idx]);
-			if (http_queues->eth_txq_ctx[idx] == NULL) {
-				DOCA_LOG_ERR("Failed doca_eth_txq_as_doca_ctx: %s", doca_error_get_descr(result));
-				destroy_tcp_queues(tcp_queues, http_server, http_queues);
-				return DOCA_ERROR_BAD_STATE;
-			}
-
-			result = doca_ctx_set_datapath_on_gpu(http_queues->eth_txq_ctx[idx], http_queues->gpu_dev);
-			if (result != DOCA_SUCCESS) {
-				DOCA_LOG_ERR("Failed doca_ctx_set_datapath_on_gpu: %s", doca_error_get_descr(result));
-				destroy_tcp_queues(tcp_queues, http_server, http_queues);
-				return DOCA_ERROR_BAD_STATE;
-			}
-
-			if (pe != NULL) {
-				event_user_data[idx].u64 = idx;
-				result =
-					doca_eth_txq_gpu_event_error_send_packet_register(http_queues->eth_txq_cpu[idx],
-											  event_error_send_packet_cb,
-											  event_user_data[idx]);
-				if (result != DOCA_SUCCESS) {
-					DOCA_LOG_ERR("Unable to set DOCA progress engine callback: %s",
-						     doca_error_get_descr(result));
-					destroy_tcp_queues(tcp_queues, http_server, http_queues);
-					return DOCA_ERROR_BAD_STATE;
-				}
-
-				result = doca_pe_connect_ctx(pe, http_queues->eth_txq_ctx[idx]);
-				if (result != DOCA_SUCCESS) {
-					DOCA_LOG_ERR("Unable to set DOCA progress engine to DOCA Eth Txq: %s",
-						     doca_error_get_descr(result));
-					destroy_tcp_queues(tcp_queues, http_server, http_queues);
-					return DOCA_ERROR_BAD_STATE;
-				}
-			}
-
-			result = doca_ctx_start(http_queues->eth_txq_ctx[idx]);
-			if (result != DOCA_SUCCESS) {
-				DOCA_LOG_ERR("Failed doca_ctx_start: %s", doca_error_get_descr(result));
-				destroy_tcp_queues(tcp_queues, http_server, http_queues);
-				return DOCA_ERROR_BAD_STATE;
-			}
-
-			result = doca_eth_txq_get_gpu_handle(http_queues->eth_txq_cpu[idx],
-							     &(http_queues->eth_txq_gpu[idx]));
-			if (result != DOCA_SUCCESS) {
-				DOCA_LOG_ERR("Failed doca_eth_txq_get_gpu_handle: %s", doca_error_get_descr(result));
-				destroy_tcp_queues(tcp_queues, http_server, http_queues);
-				return DOCA_ERROR_BAD_STATE;
-			}
 		}
 	}
 
 	if (http_server) {
+		for (uint32_t idx = 0; idx < TX_QUEUES; idx++) {
+			result = create_send_queue(http_queues, idx, pe, event_error_send_packet_cb);
+			if (result != DOCA_SUCCESS) {
+				destroy_tcp_queues(tcp_queues, http_server, http_queues);
+				return result;
+			}
+		}
+
 		/* Prepare packets for HTTP response to GET INDEX */
 		result = create_tx_buf(&http_queues->buf_page_index,
 				       http_queues->gpu_dev,
@@ -647,7 +655,11 @@ doca_error_t destroy_tcp_queues(struct rxq_tcp_queues *tcp_queues,
 					return DOCA_ERROR_BAD_STATE;
 				}
 			}
+		}
+	}
 
+	if (http_server) {
+		for (int idx = 0; idx < TX_QUEUES; idx++) {
 			if (http_queues->eth_txq_ctx[idx]) {
 				result = doca_ctx_stop(http_queues->eth_txq_ctx[idx]);
 				if (result != DOCA_SUCCESS) {
@@ -664,9 +676,7 @@ doca_error_t destroy_tcp_queues(struct rxq_tcp_queues *tcp_queues,
 				}
 			}
 		}
-	}
 
-	if (http_server) {
 		/* Destroy inference semaphore */
 		if (tcp_queues->sem_inference_cpu) {
 			result = doca_gpu_semaphore_stop(tcp_queues->sem_inference_cpu);

@@ -22,6 +22,7 @@ __device__ unsigned long long g_tx_buf_counter = 0;
 #include "filters.cuh"
 #include "ring_buffer.h"  /* Ring Buffer UVM */
 #include "slot_claim.h"   /* Queue-entry -> slot ownership rules */
+#include "in_progress.cuh"
 
 /* HTTP Response Buffer Layout Constants */
 #define HTTP_BODY_TEMP_OFFSET  256  /* Temporary offset for body construction */
@@ -29,6 +30,8 @@ __device__ unsigned long long g_tx_buf_counter = 0;
 
 #define HTTP_RESP_PREFIX "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
 #define HTTP_RESP_PREFIX_LEN 65
+#define HTTP_ERR_PREFIX "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: "
+#define HTTP_ERR_PREFIX_LEN 84
 #define HTTP_RESP_SUFFIX "\r\nConnection: keep-alive\r\n\r\n"
 #define HTTP_RESP_SUFFIX_LEN 28
 #define HTTP_ERR_BODY "{\"error\":\"no result\"}"
@@ -37,6 +40,14 @@ __device__ unsigned long long g_tx_buf_counter = 0;
 /* Keep the compat layer's send bound in step with the real TX buffer size */
 static_assert(GAZSI_TX_SEND_MAX == TX_BUF_MAX_SZ,
 	      "GAZSI_TX_SEND_MAX must match TX_BUF_MAX_SZ");
+
+/* The addresses of a slot are those of the response */
+static __device__ void slot_answered(const struct inference_ring_slot *slot, uint32_t end)
+{
+	const struct request_id id = {slot->ip_dst_addr, slot->ip_src_addr, slot->tcp_dst_port, slot->tcp_src_port, end};
+
+	request_answered(&id);
+}
 
 /* Warp-level parallel memcpy - each lane copies dst[lane_id], dst[lane_id+32], ... */
 __device__ static inline void warp_memcpy(char *dst, const char *src, int len, int lane_id)
@@ -75,6 +86,22 @@ __device__ static inline int int_to_str(char *buf, int value)
 		buf[i] = digits[num_digits - 1 - i];
 
 	return num_digits;
+}
+
+#ifndef TX_LANES
+#define TX_LANES WARP_SIZE /* the tests run the kernel with one lane */
+#endif
+
+#define ACK_PADDING 6 /* an Ethernet frame has at least 60 bytes */
+
+/* Response without a body, return bytes written */
+__device__ static int put_refusal(char *buf, uint32_t status)
+{
+	const char *line = status == 404 ? "HTTP/1.1 404 Not Found" :
+			   status == 411 ? "HTTP/1.1 411 Length Required" :
+			   status == 413 ? "HTTP/1.1 413 Content Too Large" : "HTTP/1.1 400 Bad Request";
+	int len = strcpy_to_buf(buf, line, 64);
+	return len + strcpy_to_buf(buf + len, "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 64);
 }
 
 /* Global control-plane pointer (host-mapped) */
@@ -139,16 +166,18 @@ __device__ void http_set_mac_addr(struct eth_ip_tcp_hdr *hdr, const uint16_t *sr
 	((uint16_t *)hdr->l2_hdr.d_addr_bytes)[2] = dst_bytes[2];
 }
 
+struct send_queues {
+	struct doca_gpu_eth_txq *txq[TX_QUEUES];
+};
+
+template <bool kSliced>
 __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
-					struct doca_gpu_eth_txq *txq0, struct doca_gpu_eth_txq *txq1, struct doca_gpu_eth_txq *txq2, struct doca_gpu_eth_txq *txq3,
-					int sem_num,
-					struct doca_gpu_semaphore_gpu *sem_http0, struct doca_gpu_semaphore_gpu *sem_http1, struct doca_gpu_semaphore_gpu *sem_http2, struct doca_gpu_semaphore_gpu *sem_http3,
+					struct send_queues txqs,
 					struct doca_gpu_buf_arr *buf_arr_gpu_page_index, uint32_t nbytes_page_index,
 					struct doca_gpu_buf_arr *buf_arr_gpu_page_contacts, uint32_t nbytes_page_contacts,
 					struct doca_gpu_buf_arr *buf_arr_gpu_page_not_found, uint32_t nbytes_page_not_found)
 {
 	doca_error_t ret;
-	struct doca_gpu_eth_txq *txq = NULL;
 	struct doca_gpu_buf *buf = NULL;
 	uintptr_t buf_addr;
 	struct eth_ip_tcp_hdr *hdr;
@@ -158,35 +187,66 @@ __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
 	uint32_t nbytes_page = 0;
 	uint32_t lane_id = threadIdx.x % WARP_SIZE;
 	uint32_t warp_id = threadIdx.x / WARP_SIZE;
+	struct doca_gpu_eth_txq *txq = txqs.txq[warp_id]; /* no other warp may commit to it */
 
 	/* Use global atomic counter for TX buffer index allocation */
 	uint64_t doca_gpu_buf_idx = 0;
 
-	if (warp_id == 0) {
-		txq = txq0;
-	} else if (warp_id == 1) {
-		txq = txq1;
-	} else if (warp_id == 2) {
-		txq = txq2;
-	} else if (warp_id == 3) {
-		txq = txq3;
-	} else {
-		return;
+	__shared__ uint32_t slice_sent; /* this slice has taken something to send */
+	/* The slot each warp answers. Its fields are in host memory: read one by one, each costs a trip over PCIe. */
+	__shared__ uint64_t slot_words[TX_QUEUES][sizeof(struct inference_ring_slot) / sizeof(uint64_t)]
+		__attribute__((aligned(128)));
+	if constexpr (kSliced) {
+		if (threadIdx.x == 0)
+			DOCA_GPUNETIO_VOLATILE(slice_sent) = 0;
+		__syncthreads();
 	}
 
-	while (DOCA_GPUNETIO_VOLATILE(*exit_cond) == 0) {
+	for (unsigned int poll = 0; ; ++poll) {
+		if constexpr (kSliced) {
+			/* Yield between complete responses, including the empty-queue path. */
+			if (poll == 256 || __shfl_sync(WARP_FULL_MASK,
+					lane_id == 0 ? DOCA_GPUNETIO_VOLATILE(*exit_cond) : 0u, 0))
+				break;
+		} else if (DOCA_GPUNETIO_VOLATILE(*exit_cond) != 0) {
+			break;
+		}
 		send_pkts = 0;
+		struct inference_ring_slot *current_slot = nullptr;
+		int sent_slot = -1; /* to be recycled once the NIC knows of the packet */
 		if (txq && g_inference_ring_buf != nullptr) {
 			int slot_idx = -1;
-			struct inference_ring_slot *current_slot = nullptr;
 
 			/* Q2: O(1) pop from response_queue (only lane 0 pops) */
-			if (lane_id == 0)
+			if (lane_id == 0) {
+				/*
+				 * A slice leaves the GPU once it finds nothing more to send, if it
+				 * has sent something or the model runs. Looked up before the queues,
+				 * so they were empty after that. What comes later stays queued, and
+				 * the host starts another slice for it.
+				 */
+				bool leave = false;
+				if constexpr (kSliced)
+					leave = DOCA_GPUNETIO_VOLATILE(slice_sent) != 0 ||
+						(poll % 16 == 0 && g_inference_ring_buf->batch_running != 0);
 				slot_idx = gpu_iq_pop(&g_inference_ring_buf->response_queue);
+				/* Refusals can wait: do not slow down every empty poll */
+				if (slot_idx < 0 && (leave || poll % 16 == 0))
+					slot_idx = gpu_iq_pop(&g_inference_ring_buf->reject_queue);
+				if constexpr (kSliced) {
+					if (slot_idx >= 0)
+						DOCA_GPUNETIO_VOLATILE(slice_sent) = 1;
+					else if (leave)
+						slot_idx = -2;
+				}
+			}
 			slot_idx = __shfl_sync(0xffffffff, slot_idx, 0);
+			__syncwarp(); /* what lane 0 has acquired is there for all */
 
 			if (slot_idx < 0) {
 				__syncwarp();
+				if (slot_idx == -2)
+					break;
 				continue;
 			}
 
@@ -221,7 +281,16 @@ __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
 					doca_gpu_buf_idx = atomicAdd(&g_tx_buf_counter, 1ULL) % TX_BUF_NUM;
 				doca_gpu_buf_idx = __shfl_sync(0xffffffff, doca_gpu_buf_idx, 0);
 
-				enum http_page_get page_type = (enum http_page_get)current_slot->http_page_type;
+				/* Written before RESULT_READY, and ours until it is FREE. All lanes read at once. */
+				uint32_t free_tail = g_payload_plane->free_pool.tail;
+				uint32_t free_head = g_payload_plane->free_pool.head;
+				for (uint32_t i = lane_id; i < sizeof(slot_words[0]) / sizeof(slot_words[0][0]); i += TX_LANES)
+					slot_words[warp_id][i] = ((const volatile uint64_t *)current_slot)[i];
+				__syncwarp();
+				const struct inference_ring_slot *copy =
+					(const struct inference_ring_slot *)slot_words[warp_id];
+
+				enum http_page_get page_type = (enum http_page_get)copy->http_page_type;
 
 				/*
 				 * Any buffer or send failure must be propagated, not swallowed:
@@ -230,15 +299,7 @@ __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
 				 */
 				bool tx_failed = false;
 
-				if (page_type == HTTP_GET_INDEX) {
-					ret = doca_gpu_dev_buf_get_buf(buf_arr_gpu_page_index, doca_gpu_buf_idx, &buf);
-					if (ret != DOCA_SUCCESS) {
-						printf("Error %d doca_gpu_dev_eth_rxq_get_buf block %d thread %d\n", ret, warp_id, lane_id);
-						DOCA_GPUNETIO_VOLATILE(*exit_cond) = 1;
-						break;
-					}
-					nbytes_page = nbytes_page_index;
-				} else if (page_type == HTTP_GET_CONTACTS) {
+				if (page_type == HTTP_GET_CONTACTS) {
 					ret = doca_gpu_dev_buf_get_buf(buf_arr_gpu_page_contacts, doca_gpu_buf_idx, &buf);
 					if (ret != DOCA_SUCCESS) {
 						printf("Error %d doca_gpu_dev_eth_rxq_get_buf block %d thread %d\n", ret, warp_id, lane_id);
@@ -246,7 +307,8 @@ __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
 						break;
 					}
 					nbytes_page = nbytes_page_contacts;
-				} else if (page_type == HTTP_GET_INFERENCE) {
+				} else if (page_type == HTTP_GET_INFERENCE || page_type == HTTP_REJECTED ||
+					   page_type == HTTP_ACK_ONLY) {
 					ret = doca_gpu_dev_buf_get_buf(buf_arr_gpu_page_index, doca_gpu_buf_idx, &buf);
 					if (ret != DOCA_SUCCESS) {
 						printf("Error %d doca_gpu_dev_eth_rxq_get_buf block %d thread %d\n", ret, warp_id, lane_id);
@@ -254,7 +316,7 @@ __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
 						break;
 					}
 					nbytes_page = nbytes_page_index; /* Will be updated with JSON response */
-				} else {
+				} else { /* also for the index: its buffers carry the responses */
 					ret = doca_gpu_dev_buf_get_buf(buf_arr_gpu_page_not_found, doca_gpu_buf_idx, &buf);
 					if (ret != DOCA_SUCCESS) {
 						printf("Error %d doca_gpu_dev_eth_rxq_get_buf block %d thread %d\n", ret, warp_id, lane_id);
@@ -272,7 +334,7 @@ __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
 				}
 
 				if (page_type == HTTP_GET_INFERENCE) {
-					uint32_t nrec = current_slot->record_count;
+					uint32_t nrec = copy->record_count;
 					if (nrec == 0) nrec = 1;
 
 					/*
@@ -283,9 +345,16 @@ __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
 					struct inference_payload_slot *pay =
 						(g_payload_plane != nullptr) ? &g_payload_plane->slots[slot_idx] : nullptr;
 
+					/*
+					 * The request says where its response belongs, so a repeated
+					 * request is answered in the same place. Requests sharing a
+					 * slot are answered back to back.
+					 */
+					uint32_t seq = BYTE_SWAP32(copy->tcp_sent_seq);
+
 					for (uint32_t rec = 0; rec < nrec; rec++) {
 						uint32_t rec_len = (pay != nullptr)
-							? current_slot->directory[rec].resp_length : 0;
+							? copy->directory[rec].resp_length : 0;
 
 						if (rec > 0) {
 							if (lane_id == 0)
@@ -304,9 +373,9 @@ __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
 
 						if (lane_id == 0) {
 							if (rec == 0) current_slot->t8_gpu_sent = clock64();
-							header_len = HTTP_RESP_PREFIX_LEN;
 							body_len = (int)rec_len;
 							have_body = (body_len > 0 && body_len <= HTTP_BODY_MAX_LEN);
+							header_len = have_body ? HTTP_RESP_PREFIX_LEN : HTTP_ERR_PREFIX_LEN;
 							if (!have_body)
 								body_len = HTTP_ERR_BODY_LEN;
 							header_len += int_to_str(response_buf + header_len, body_len);
@@ -318,7 +387,10 @@ __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
 						have_body = __shfl_sync(0xffffffff, have_body, 0);
 						nbytes_page = __shfl_sync(0xffffffff, nbytes_page, 0);
 
-						warp_memcpy(response_buf, HTTP_RESP_PREFIX, HTTP_RESP_PREFIX_LEN, lane_id);
+						if (have_body)
+							warp_memcpy(response_buf, HTTP_RESP_PREFIX, HTTP_RESP_PREFIX_LEN, lane_id);
+						else
+							warp_memcpy(response_buf, HTTP_ERR_PREFIX, HTTP_ERR_PREFIX_LEN, lane_id);
 						__syncwarp();
 						warp_memcpy(response_buf + header_len, HTTP_RESP_SUFFIX, HTTP_RESP_SUFFIX_LEN, lane_id);
 						int bo = header_len + HTTP_RESP_SUFFIX_LEN;
@@ -337,55 +409,27 @@ __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
 						}
 
 						raw_to_tcp(buf_addr, &hdr, &payload);
-						http_set_mac_addr(hdr, (uint16_t *)current_slot->eth_src_addr_bytes, (uint16_t *)current_slot->eth_dst_addr_bytes);
-						hdr->l3_hdr.src_addr = current_slot->ip_src_addr;
-						hdr->l3_hdr.dst_addr = current_slot->ip_dst_addr;
-						hdr->l4_hdr.src_port = current_slot->tcp_src_port;
-						hdr->l4_hdr.dst_port = current_slot->tcp_dst_port;
-						uint32_t my_seq_n = 0, my_ack_n = 0;
-						if (lane_id == 0) {
-							uint32_t conn_h = current_slot->ip_src_addr ^ current_slot->ip_dst_addr;
-							conn_h ^= (uint32_t)current_slot->tcp_src_port ^ (uint32_t)current_slot->tcp_dst_port;
-							conn_h ^= (conn_h >> 16);
-							uint32_t ct_idx = conn_h & (GPU_CONN_TABLE_SIZE - 1);
-							struct gpu_conn_state *cs = &g_inference_ring_buf->conn_table[ct_idx];
-
-							if (cs->active && cs->conn_hash == conn_h) {
-								uint32_t tcp_payload_size = nbytes_page;
-								uint32_t cur_seq = cs->sent_seq;
-								uint32_t last_ack = cs->recv_ack;
-								uint32_t cwnd = cs->cwnd;
-								uint32_t bytes_in_flight = cur_seq - last_ack;
-								if (bytes_in_flight > 0x80000000u) bytes_in_flight = 0;
-
-								if (bytes_in_flight + tcp_payload_size <= cwnd) {
-									cuda::atomic_ref<uint32_t, cuda::thread_scope_system>
-										seq_ref(*(uint32_t *)&cs->sent_seq);
-									uint32_t my_seq = seq_ref.fetch_add(tcp_payload_size, cuda::memory_order_relaxed);
-									my_seq_n = BYTE_SWAP32(my_seq);
-									my_ack_n = BYTE_SWAP32(last_ack);
-								} else {
-									my_seq_n = current_slot->tcp_sent_seq;
-									my_ack_n = current_slot->tcp_recv_ack;
-								}
-							} else {
-								my_seq_n = current_slot->tcp_sent_seq;
-								my_ack_n = current_slot->tcp_recv_ack;
-							}
-						}
-					hdr->l4_hdr.sent_seq = __shfl_sync(0xffffffff, my_seq_n, 0);
-						hdr->l4_hdr.recv_ack = __shfl_sync(0xffffffff, my_ack_n, 0);
+						http_set_mac_addr(hdr, (uint16_t *)copy->eth_src_addr_bytes, (uint16_t *)copy->eth_dst_addr_bytes);
+						hdr->l3_hdr.src_addr = copy->ip_src_addr;
+						hdr->l3_hdr.dst_addr = copy->ip_dst_addr;
+						hdr->l4_hdr.src_port = copy->tcp_src_port;
+						hdr->l4_hdr.dst_port = copy->tcp_dst_port;
+						hdr->l4_hdr.sent_seq = BYTE_SWAP32(seq);
+						hdr->l4_hdr.recv_ack = copy->directory[rec].tcp_recv_ack;
+						seq += nbytes_page;
 
 						hdr->l4_hdr.tcp_flags = TCP_FLAG_ACK | TCP_FLAG_PSH;
 						hdr->l4_hdr.cksum = 0;
-						uint32_t free_estimate = g_inference_ring_buf->free_pool.tail - g_inference_ring_buf->free_pool.head;
+						uint32_t free_estimate = free_tail - free_head;
 						if (free_estimate > INFERENCE_RING_SIZE) free_estimate = 0;
-						uint16_t rx_win = (uint16_t)(free_estimate * 1460);
+						uint32_t rx_win = free_estimate * 1460;
 						if (rx_win < 1460) rx_win = 1460;
-						hdr->l4_hdr.rx_win = BYTE_SWAP16(rx_win);
+						if (rx_win > UINT16_MAX) rx_win = UINT16_MAX;
+						hdr->l4_hdr.rx_win = BYTE_SWAP16((uint16_t)rx_win);
 						hdr->l3_hdr.total_length = BYTE_SWAP16(sizeof(struct ipv4_hdr) + sizeof(struct tcp_hdr) + nbytes_page);
 						hdr->l3_hdr.hdr_checksum = 0;
 
+						GAZSI_TX_PACKET_DONE();
 						uint32_t send_bad = 0;
 						if (lane_id == 0) {
 							ret = doca_gpu_dev_eth_txq_send_enqueue_strong(txq, buf, base_pkt_len + nbytes_page, 0);
@@ -394,6 +438,7 @@ __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
 								send_bad = 1;
 							} else {
 								send_pkts++;
+								slot_answered(copy, copy->directory[rec].tcp_recv_ack);
 							}
 						}
 						send_bad = __shfl_sync(0xffffffff, send_bad, 0);
@@ -409,29 +454,43 @@ __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
 						}
 					}
 				} else {
+				if (page_type == HTTP_REJECTED) {
+					if (lane_id == 0)
+						nbytes_page = put_refusal((char *)(buf_addr + base_pkt_len), copy->len);
+					nbytes_page = __shfl_sync(0xffffffff, nbytes_page, 0);
+				} else if (page_type == HTTP_ACK_ONLY) {
+					nbytes_page = 0;
+					if (lane_id < ACK_PADDING)
+						((char *)(buf_addr + base_pkt_len))[lane_id] = 0;
+				}
 				raw_to_tcp(buf_addr, &hdr, &payload);
-				http_set_mac_addr(hdr, (uint16_t *)current_slot->eth_src_addr_bytes, (uint16_t *)current_slot->eth_dst_addr_bytes);
-				hdr->l3_hdr.src_addr = current_slot->ip_src_addr;
-				hdr->l3_hdr.dst_addr = current_slot->ip_dst_addr;
-				hdr->l4_hdr.src_port = current_slot->tcp_src_port;
-				hdr->l4_hdr.dst_port = current_slot->tcp_dst_port;
-				hdr->l4_hdr.sent_seq = current_slot->tcp_sent_seq;
-				hdr->l4_hdr.recv_ack = current_slot->tcp_recv_ack;
-				
-				hdr->l4_hdr.tcp_flags = TCP_FLAG_ACK | TCP_FLAG_PSH;
+				http_set_mac_addr(hdr, (uint16_t *)copy->eth_src_addr_bytes, (uint16_t *)copy->eth_dst_addr_bytes);
+				hdr->l3_hdr.src_addr = copy->ip_src_addr;
+				hdr->l3_hdr.dst_addr = copy->ip_dst_addr;
+				hdr->l4_hdr.src_port = copy->tcp_src_port;
+				hdr->l4_hdr.dst_port = copy->tcp_dst_port;
+				hdr->l4_hdr.sent_seq = copy->tcp_sent_seq;
+				hdr->l4_hdr.recv_ack = copy->tcp_recv_ack;
+
+				hdr->l4_hdr.tcp_flags = TCP_FLAG_ACK | (page_type == HTTP_ACK_ONLY ? 0 : TCP_FLAG_PSH) |
+					(page_type == HTTP_REJECTED ? TCP_FLAG_FIN : 0);
 				hdr->l4_hdr.cksum = 0;
 				hdr->l3_hdr.total_length = BYTE_SWAP16(sizeof(struct ipv4_hdr) + sizeof(struct tcp_hdr) + nbytes_page);
 				hdr->l3_hdr.hdr_checksum = 0;
 
+				GAZSI_TX_PACKET_DONE();
 				uint32_t send_bad2 = 0;
 				if (lane_id == 0) {
-					ret = doca_gpu_dev_eth_txq_send_enqueue_strong(txq, buf, base_pkt_len + nbytes_page, 0);
+					ret = doca_gpu_dev_eth_txq_send_enqueue_strong(txq, buf, base_pkt_len + nbytes_page +
+								(page_type == HTTP_ACK_ONLY ? ACK_PADDING : 0), 0);
 					if (ret != DOCA_SUCCESS) {
 						printf("Error %d doca_gpu_dev_eth_txq_send_enqueue_strong block %d thread %d\n", ret, warp_id, lane_id);
 						DOCA_GPUNETIO_VOLATILE(*exit_cond) = 1;
 						send_bad2 = 1;
 					} else {
 						send_pkts++;
+						if (page_type == HTTP_REJECTED)
+							slot_answered(copy, copy->tcp_recv_ack);
 					}
 				}
 				send_bad2 = __shfl_sync(0xffffffff, send_bad2, 0);
@@ -454,13 +513,7 @@ __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
 					}
 					__syncwarp();
 				} else {
-					{
-						cuda::atomic_ref<uint32_t, cuda::thread_scope_system>
-							ready_ref(*(uint32_t*)&current_slot->ready);
-						ready_ref.store(UVM_STATUS_FREE, cuda::memory_order_release);
-					}
-					if (lane_id == 0)
-						gpu_iq_push(&g_inference_ring_buf->free_pool, slot_idx);
+					sent_slot = slot_idx;
 				}
 			}
 		}
@@ -475,6 +528,22 @@ __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
 		if (lane_id == 0 && send_pkts > 0) {
 			doca_gpu_dev_eth_txq_commit_strong(txq);
 			doca_gpu_dev_eth_txq_push(txq);
+		}
+		if (lane_id == 0 && sent_slot >= 0) {
+			/*
+			 * After the send, which must not wait for it: the packet has its own
+			 * copy of everything. One lane does both, in this order. A FREE from
+			 * any other lane could land after the push, on a slot RX has already
+			 * reused.
+			 */
+			cuda::atomic_ref<uint32_t, cuda::thread_scope_system>
+				ready_ref(*(uint32_t*)&current_slot->ready);
+			ready_ref.store(UVM_STATUS_FREE, cuda::memory_order_relaxed);
+			gpu_iq_push(&g_payload_plane->free_pool, sent_slot);
+#ifdef GAZSI_SLOT_STATS
+			atomicAdd((unsigned long long *)&g_inference_ring_buf->completed_slots, 1ULL);
+			atomicSub((unsigned int *)&g_inference_ring_buf->occupied_slots, 1U);
+#endif
 		}
 		__syncwarp();
 	}
@@ -498,13 +567,12 @@ doca_error_t kernel_http_server(cudaStream_t stream, uint32_t *exit_cond, struct
 		return DOCA_ERROR_BAD_STATE;
 	}
 
-	/*
-	 * Assume no more than MAX_QUEUE (4) receive queues
-	 */
-	cuda_kernel_http_server<<<1, tcp_queues->numq * WARP_SIZE, 0, stream>>>(exit_cond,
-								http_queues->eth_txq_gpu[0], http_queues->eth_txq_gpu[1], http_queues->eth_txq_gpu[2], http_queues->eth_txq_gpu[3],
-								tcp_queues->nums,
-								tcp_queues->sem_http_gpu[0], tcp_queues->sem_http_gpu[1], tcp_queues->sem_http_gpu[2], tcp_queues->sem_http_gpu[3],
+	struct send_queues txqs;
+	for (int i = 0; i < TX_QUEUES; i++)
+		txqs.txq[i] = http_queues->eth_txq_gpu[i];
+
+	auto tx_kernel = tcp_queues->sliced_polling ? cuda_kernel_http_server<true> : cuda_kernel_http_server<false>;
+	tx_kernel<<<1, TX_QUEUES * WARP_SIZE, 0, stream>>>(exit_cond, txqs,
 								http_queues->buf_page_index.buf_arr_gpu, http_queues->buf_page_index.pkt_nbytes,
 								http_queues->buf_page_contacts.buf_arr_gpu, http_queues->buf_page_contacts.pkt_nbytes,
 								http_queues->buf_page_not_found.buf_arr_gpu, http_queues->buf_page_not_found.pkt_nbytes

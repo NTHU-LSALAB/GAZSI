@@ -15,6 +15,10 @@ DOCA_LOG_REGISTER(GPUNET_FLOW);
 
 static uint64_t default_flow_timeout_usec;
 
+/* How long the NIC may take to confirm the rule of a new connection */
+#define CONNECTION_RULE_TIMEOUT_US 10000
+#define CONNECTION_RULE_POLL_US 100
+
 struct doca_flow_port *init_doca_flow(uint16_t port_id, uint8_t rxq_num)
 {
 	doca_error_t result;
@@ -665,6 +669,7 @@ doca_error_t enable_tcp_gpu_offload(struct doca_flow_port *port,
 				    struct tcp_session_entry *session_entry)
 {
 	doca_error_t result;
+	enum doca_flow_entry_status status;
 	char src_addr[INET_ADDRSTRLEN];
 	char dst_addr[INET_ADDRSTRLEN];
 
@@ -704,16 +709,30 @@ doca_error_t enable_tcp_gpu_offload(struct doca_flow_port *port,
 
 	inet_ntop(AF_INET, &session_entry->key.src_addr, src_addr, INET_ADDRSTRLEN);
 	inet_ntop(AF_INET, &session_entry->key.dst_addr, dst_addr, INET_ADDRSTRLEN);
-	DOCA_LOG_INFO("Created TCP offload session %s:%d>%s:%d",
+	DOCA_LOG_DBG("Created TCP offload session %s:%d>%s:%d",
 		      src_addr,
 		      htons(session_entry->key.src_port),
 		      dst_addr,
 		      htons(session_entry->key.dst_port));
 
-	result = doca_flow_entries_process(port, queue_id, default_flow_timeout_usec, 0);
-	if (result != DOCA_SUCCESS) {
-		DOCA_LOG_ERR("RxQ pipe entry process failed with: %s", doca_error_get_descr(result));
-		return result;
+	/*
+	 * The client may send its request as soon as it is answered, so the rule must
+	 * work by then. A rule still being created cannot be removed either. Go by the
+	 * status of this rule: completions of earlier ones may come first, or never.
+	 */
+	for (int waited_us = 0; (status = doca_flow_pipe_entry_get_status(session_entry->flow)) ==
+	     DOCA_FLOW_ENTRY_STATUS_IN_PROCESS && waited_us < CONNECTION_RULE_TIMEOUT_US;
+	     waited_us += CONNECTION_RULE_POLL_US) {
+		result = doca_flow_entries_process(port, queue_id, CONNECTION_RULE_POLL_US, 1);
+		if (result != DOCA_SUCCESS) {
+			DOCA_LOG_ERR("RxQ pipe entry process failed with: %s", doca_error_get_descr(result));
+			return result;
+		}
+	}
+	if (status != DOCA_FLOW_ENTRY_STATUS_SUCCESS) {
+		DOCA_LOG_ERR("Connection rule was not created: %s",
+			     status == DOCA_FLOW_ENTRY_STATUS_ERROR ? "refused by the NIC" : "no confirmation");
+		return DOCA_ERROR_DRIVER;
 	}
 
 	return DOCA_SUCCESS;
@@ -726,17 +745,6 @@ doca_error_t disable_tcp_gpu_offload(struct doca_flow_port *port,
 	doca_error_t result;
 	char src_addr[INET_ADDRSTRLEN];
 	char dst_addr[INET_ADDRSTRLEN];
-
-	/*
-	 * Because those flows tend to be extremely short-lived,
-	 * process the queue once more to ensure the newly created
-	 * flows have been able to reach a deletable state.
-	 */
-	result = doca_flow_entries_process(port, queue_id, default_flow_timeout_usec, 0);
-	if (result != DOCA_SUCCESS) {
-		DOCA_LOG_ERR("RxQ pipe entry process failed with: %s", doca_error_get_descr(result));
-		return result;
-	}
 
 	result = doca_flow_pipe_remove_entry(queue_id, DOCA_FLOW_NO_WAIT, session_entry->flow);
 
@@ -752,15 +760,16 @@ doca_error_t disable_tcp_gpu_offload(struct doca_flow_port *port,
 	} else {
 		inet_ntop(AF_INET, &session_entry->key.src_addr, src_addr, INET_ADDRSTRLEN);
 		inet_ntop(AF_INET, &session_entry->key.dst_addr, dst_addr, INET_ADDRSTRLEN);
-		DOCA_LOG_INFO("Destroyed TCP offload session %s:%d>%s:%d",
+		DOCA_LOG_DBG("Destroyed TCP offload session %s:%d>%s:%d",
 			      src_addr,
 			      htons(session_entry->key.src_port),
 			      dst_addr,
 			      htons(session_entry->key.dst_port));
 	}
 
-	/* Flush the removal — ensure flow entry is fully deleted in HW */
-	doca_flow_entries_process(port, queue_id, default_flow_timeout_usec, 0);
+	/* Collect one completion per removal, so that they do not pile up */
+	if (result == DOCA_SUCCESS)
+		doca_flow_entries_process(port, queue_id, CONNECTION_RULE_TIMEOUT_US, 1);
 
 	return result;
 }

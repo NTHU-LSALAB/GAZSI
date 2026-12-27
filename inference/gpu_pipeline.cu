@@ -35,9 +35,85 @@ __device__ static inline bool gazsi_item_valid(const struct gazsi_batch_item *it
 	return true;
 }
 
+/*
+ * All threads of a block: bring the request text into shared memory. Walking through it is
+ * serial, and every byte read from device memory would cost that walk a few hundred cycles.
+ */
+__device__ static void dev_fetch_text(char *to, const char *from, uint32_t len)
+{
+	for (uint32_t i = threadIdx.x; i < len && i < GAZSI_TOKENIZE_MAX; i += blockDim.x)
+		to[i] = from[i];
+	__syncthreads();
+}
+
 /* ------------------------------------------------------------------ */
 /* Tokenization                                                       */
 /* ------------------------------------------------------------------ */
+
+/*
+ * Parse the client-tokenized GPT-2 wire form `ids:<id0>,<id1>,...`.
+ *
+ * Returns -1 when the request is not in pretokenized mode, a positive token
+ * count on success, and one EOT token for malformed pretokenized input. The
+ * latter keeps TensorRT indexing in bounds while making invalid input
+ * deterministic. Rows are already zeroed by the caller.
+ */
+__host__ __device__ static int gazsi_parse_gpt2_ids(const char *text, uint32_t limit,
+						    int64_t *ids, int64_t *mask,
+						    int seq_len)
+{
+	if (limit < 4 || text[0] != 'i' || text[1] != 'd' ||
+	    text[2] != 's' || text[3] != ':')
+		return -1;
+
+	uint32_t pos = 4;
+	int count = 0;
+	bool invalid = false;
+
+	while (pos < limit && text[pos] != '\0' && count < seq_len) {
+		uint64_t value = 0;
+		int digits = 0;
+		while (pos < limit && text[pos] >= '0' && text[pos] <= '9') {
+			value = value * 10ULL + (uint64_t)(text[pos] - '0');
+			if (value >= GAZSI_GPT2_VOCAB_SIZE)
+				invalid = true;
+			pos++;
+			digits++;
+		}
+		if (digits == 0 || invalid) {
+			invalid = true;
+			break;
+		}
+
+		ids[count] = (int64_t)value;
+		mask[count] = 1;
+		count++;
+
+		if (pos >= limit || text[pos] == '\0')
+			break;
+		if (text[pos] != ',') {
+			invalid = true;
+			break;
+		}
+		pos++;
+		if (pos >= limit || text[pos] == '\0') {
+			invalid = true;
+			break;
+		}
+	}
+
+	if (count == 0 || invalid) {
+		for (int i = 0; i < count; i++) {
+			ids[i] = 0;
+			mask[i] = 0;
+		}
+		ids[0] = GAZSI_GPT2_EOT_ID;
+		mask[0] = 1;
+		return 1;
+	}
+
+	return count;
+}
 
 /*
  * Word-boundary tokenizer, device side.
@@ -50,9 +126,9 @@ __device__ static inline bool gazsi_item_valid(const struct gazsi_batch_item *it
  *   - an empty request emits exactly [CLS] [SEP]
  *   - unused positions stay 0 in both ids and mask
  *
- * One block per batch element: all threads clear the row, then lane 0 walks
- * the bytes. The walk is inherently serial (rolling hash), but it is at most
- * GAZSI_TOKENIZE_MAX bytes of device-local work.
+ * One block per batch element: all threads clear the row and fetch the text,
+ * then thread 0 walks the bytes. The walk is inherently serial (rolling hash),
+ * but it is at most GAZSI_TOKENIZE_MAX bytes.
  */
 __global__ static void gazsi_tokenize_kernel(const struct inference_payload_plane *plane,
 					     const struct gazsi_batch_item *items,
@@ -74,15 +150,17 @@ __global__ static void gazsi_tokenize_kernel(const struct inference_payload_plan
 		ids[i] = 0;
 		mask[i] = 0;
 	}
-	__syncthreads();
+
+	const struct gazsi_batch_item it = items[b];
+	__shared__ char text[GAZSI_TOKENIZE_MAX];
+
+	if (gazsi_item_valid(&it))
+		dev_fetch_text(text, plane->slots[it.slot_index].request + it.req_offset, it.req_length);
+	else
+		__syncthreads();
 
 	if (threadIdx.x != 0)
 		return;
-
-	const struct gazsi_batch_item it = items[b];
-
-	ids[0] = GAZSI_TOKEN_CLS;
-	mask[0] = 1;
 
 	/*
 	 * Malformed descriptor: emit the empty-input token stream rather than
@@ -90,17 +168,26 @@ __global__ static void gazsi_tokenize_kernel(const struct inference_payload_plan
 	 * so the request still gets a well-formed response.
 	 */
 	if (!gazsi_item_valid(&it)) {
+		ids[0] = GAZSI_TOKEN_CLS;
+		mask[0] = 1;
 		ids[1] = GAZSI_TOKEN_SEP;
 		mask[1] = 1;
 		token_counts[b] = 2;
 		return;
 	}
 
-	const char *text = plane->slots[it.slot_index].request + it.req_offset;
-
 	uint32_t limit = it.req_length;
 	if (limit > GAZSI_TOKENIZE_MAX)
 		limit = GAZSI_TOKENIZE_MAX;
+
+	int gpt2_count = gazsi_parse_gpt2_ids(text, limit, ids, mask, seq_len);
+	if (gpt2_count >= 0) {
+		token_counts[b] = gpt2_count;
+		return;
+	}
+
+	ids[0] = GAZSI_TOKEN_CLS;
+	mask[0] = 1;
 
 	if (limit == 0 || text[0] == '\0') {
 		ids[1] = GAZSI_TOKEN_SEP;
@@ -243,6 +330,85 @@ __device__ static int dev_put_f6(char *dst, float value, int max)
 	return n;
 }
 
+/*
+ * A response is the request text and then GAZSI_JSON_PARTS parts, each a fixed text and a
+ * number. The first warp writes the request text and the second the parts, one thread each:
+ * one thread for it all took 50 us, with nothing else running on the GPU.
+ */
+#define FORMAT_THREADS 64
+#define GAZSI_JSON_PARTS 7
+#define GAZSI_JSON_PART_MAX 56
+
+/* The longest a response can be without the request text */
+#define GAZSI_JSON_REST_MAX 200
+
+__constant__ static const char json_embedding[GAZSI_JSON_PARTS][24] = {
+	"\",\"tokens\":", ",\"embedding_sample\":[", ",", ",", "],\"inference_time_us\":", ",\"batch_size\":", "}"};
+/* The text of the token comes after the third */
+__constant__ static const char json_next_token[GAZSI_JSON_PARTS][24] = {
+	"\",\"tokens\":", ",\"next_token_id\":", ",\"next_token\":\"", "", "\",\"inference_time_us\":", ",\"batch_size\":", "}"};
+
+/*
+ * Start of a response: {"input":"<request text>, escaped for JSON, in at most max bytes.
+ * Text that does not fit is left out, by whole characters.
+ */
+__device__ static int dev_put_input(char *dst, const char *req, uint32_t len, int max)
+{
+	const char *hex = "0123456789abcdef";
+	bool cut = len >= GAZSI_TOKENIZE_MAX - 1; /* the most a request keeps: may end inside a character */
+	int n = dev_put_str(dst, "{\"input\":\"", max);
+
+	if (len > GAZSI_TOKENIZE_MAX)
+		len = GAZSI_TOKENIZE_MAX;
+	for (uint32_t i = 0, bytes; i < len && req[i] != '\0'; i += bytes) {
+		unsigned char c = (unsigned char)req[i];
+		uint32_t whole = c < 0xC0 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4; /* UTF-8 */
+		bool quoted = c == '"' || c == '\\';
+
+		for (bytes = 1; bytes < whole && i + bytes < len && (req[i + bytes] & 0xC0) == 0x80;)
+			bytes++;
+		if (cut && bytes < whole && i + bytes == len)
+			break;
+		if (n + (c < 0x20 ? 6 : quoted ? 2 : (int)bytes) > max)
+			break;
+		if (c < 0x20) {
+			n += dev_put_str(dst + n, "\\u00", max - n);
+			dst[n++] = hex[c >> 4];
+			dst[n++] = hex[c & 15];
+			continue;
+		}
+		if (quoted)
+			dst[n++] = '\\';
+		dst[n++] = (char)c;
+		for (uint32_t k = 1; k < bytes; k++)
+			dst[n++] = req[i + k];
+	}
+	return n;
+}
+
+/*
+ * All threads: put the parts behind the n bytes that are there, in at most
+ * GAZSI_RESPONSE_MAX. A thread copies its own part, if it has one. Returns the new length.
+ */
+__device__ static int dev_put_parts(char *out, int n, const int *len, int mine, const char *part)
+{
+	int at = 0;
+
+	for (int i = 0; i < GAZSI_JSON_PARTS; i++) {
+		if (i == mine)
+			at = n;
+		n += len[i];
+	}
+	if (n > GAZSI_RESPONSE_MAX)
+		n = GAZSI_RESPONSE_MAX;
+	if (mine >= 0 && mine < GAZSI_JSON_PARTS)
+		for (int i = 0; i < len[mine] && at + i < n; i++)
+			out[at + i] = part[i];
+	if (threadIdx.x == 0)
+		out[n] = '\0';
+	return n;
+}
+
 /* ------------------------------------------------------------------ */
 /* Result formatting                                                  */
 /* ------------------------------------------------------------------ */
@@ -251,10 +417,8 @@ __device__ static int dev_put_f6(char *dst, float value, int max)
  * Assemble the JSON response body for each batch element, in place, in the
  * device-resident response arena.
  *
- * Byte-for-byte the same body the host used to snprintf, so clients see no
- * change. Note the "input" field is emitted raw and unescaped — preserved
- * from the host implementation deliberately: altering it would change what
- * goes out on the socket.
+ * The same body the kernel TCP baseline writes. "input" repeats the request,
+ * escaped for JSON; it alone is shortened when the body would get too long.
  *
  * Each record writes to response[record_index * GAZSI_RESPONSE_STRIDE], a
  * fixed stride, so no record can clobber another record's request text or
@@ -269,7 +433,7 @@ __global__ static void gazsi_format_kernel(struct inference_ring_buffer *ring,
 					   int out_stride,
 					   long elapsed_us)
 {
-	int b = blockIdx.x * blockDim.x + threadIdx.x;
+	int b = blockIdx.x; /* one block for each record */
 	if (b >= batch_size)
 		return;
 
@@ -284,44 +448,31 @@ __global__ static void gazsi_format_kernel(struct inference_ring_buffer *ring,
 		return;
 
 	struct inference_payload_slot *pay = &plane->slots[it.slot_index];
-	const char *req = pay->request + it.req_offset;
+	__shared__ char req[GAZSI_TOKENIZE_MAX];
+	dev_fetch_text(req, pay->request + it.req_offset, it.req_length);
+
 	char *out = pay->response + (size_t)it.record_index * GAZSI_RESPONSE_STRIDE;
-
 	const float *emb = d_output + (size_t)b * out_stride;
+	__shared__ char part[GAZSI_JSON_PARTS][GAZSI_JSON_PART_MAX];
+	__shared__ int len[GAZSI_JSON_PARTS], input_len;
+	const int p = (int)threadIdx.x - FORMAT_THREADS / 2;
 
-	const int max = GAZSI_RESPONSE_MAX;
-	int n = 0;
+	if (p >= 0 && p < GAZSI_JSON_PARTS) {
+		int n = dev_put_str(part[p], json_embedding[p], GAZSI_JSON_PART_MAX);
 
-	n += dev_put_str(out + n, "{\"input\":\"", max - n);
-
-	uint32_t rlen = it.req_length;
-	if (rlen > GAZSI_TOKENIZE_MAX)
-		rlen = GAZSI_TOKENIZE_MAX;
-	for (uint32_t i = 0; i < rlen && n < max; i++) {
-		char c = req[i];
-		if (c == '\0')
-			break;
-		out[n++] = c;
+		if (p >= 1 && p <= 3)
+			n += dev_put_f6(part[p] + n, emb[p - 1], GAZSI_JSON_PART_MAX - n);
+		else if (p < GAZSI_JSON_PARTS - 1)
+			n += dev_put_i64(part[p] + n, p == 0 ? token_counts[b] : p == 4 ? elapsed_us : batch_size,
+					 GAZSI_JSON_PART_MAX - n);
+		len[p] = n;
+	} else if (threadIdx.x == 0) {
+		input_len = dev_put_input(out, req, it.req_length, GAZSI_RESPONSE_MAX - GAZSI_JSON_REST_MAX);
 	}
-
-	n += dev_put_str(out + n, "\",\"tokens\":", max - n);
-	n += dev_put_i64(out + n, (long long)token_counts[b], max - n);
-	n += dev_put_str(out + n, ",\"embedding_sample\":[", max - n);
-	n += dev_put_f6(out + n, emb[0], max - n);
-	if (n < max)
-		out[n++] = ',';
-	n += dev_put_f6(out + n, emb[1], max - n);
-	if (n < max)
-		out[n++] = ',';
-	n += dev_put_f6(out + n, emb[2], max - n);
-	n += dev_put_str(out + n, "],\"inference_time_us\":", max - n);
-	n += dev_put_i64(out + n, (long long)elapsed_us, max - n);
-	n += dev_put_str(out + n, ",\"batch_size\":", max - n);
-	n += dev_put_i64(out + n, (long long)batch_size, max - n);
-	n += dev_put_str(out + n, "}", max - n);
-
-	if (n < GAZSI_RESPONSE_STRIDE)
-		out[n] = '\0';
+	__syncthreads();
+	int n = dev_put_parts(out, input_len, len, p, p >= 0 && p < GAZSI_JSON_PARTS ? part[p] : nullptr);
+	if (threadIdx.x != 0)
+		return;
 
 	/* Publish length through the control plane so TX knows the byte count */
 	/*
@@ -333,18 +484,84 @@ __global__ static void gazsi_format_kernel(struct inference_ring_buffer *ring,
 	ring->slots[it.slot_index].directory[it.record_index].resp_length = (uint32_t)n;
 }
 
+/* GPT-2 LM response: one token ID plus its official tokenizer decode text. */
+__global__ static void gazsi_next_token_format_kernel(
+					struct inference_ring_buffer *ring,
+					struct inference_payload_plane *plane,
+					const struct gazsi_batch_item *items,
+					int batch_size,
+					const int64_t *next_token_ids,
+					const int32_t *token_counts,
+					const uint32_t *decode_offsets,
+					uint32_t decode_vocab_size,
+					const char *decode_bytes,
+					uint32_t decode_bytes_size,
+					long elapsed_us)
+{
+	int b = blockIdx.x; /* one block for each record */
+	if (b >= batch_size)
+		return;
+
+	const struct gazsi_batch_item it = items[b];
+	if (!gazsi_item_valid(&it))
+		return;
+
+	struct inference_payload_slot *pay = &plane->slots[it.slot_index];
+	__shared__ char req[GAZSI_TOKENIZE_MAX];
+	dev_fetch_text(req, pay->request + it.req_offset, it.req_length);
+
+	char *out = pay->response + (size_t)it.record_index * GAZSI_RESPONSE_STRIDE;
+	__shared__ char part[GAZSI_JSON_PARTS][GAZSI_JSON_PART_MAX];
+	__shared__ int len[GAZSI_JSON_PARTS], input_len;
+	const int p = (int)threadIdx.x - FORMAT_THREADS / 2;
+	const char *from = nullptr;
+
+	if (p == 3) {
+		/* The table holds the text as it goes into JSON, already escaped */
+		const int64_t token_id = next_token_ids[b];
+
+		len[p] = 0;
+		if (token_id >= 0 && (uint64_t)token_id < decode_vocab_size) {
+			uint32_t begin = decode_offsets[token_id];
+			uint32_t end = decode_offsets[token_id + 1];
+			if (begin <= end && end <= decode_bytes_size) {
+				from = decode_bytes + begin;
+				len[p] = (int)(end - begin);
+			}
+		}
+	} else if (p >= 0 && p < GAZSI_JSON_PARTS) {
+		int n = dev_put_str(part[p], json_next_token[p], GAZSI_JSON_PART_MAX);
+
+		if (p != 2 && p < GAZSI_JSON_PARTS - 1)
+			n += dev_put_i64(part[p] + n, p == 0 ? token_counts[b] : p == 1 ? next_token_ids[b] :
+					 p == 4 ? elapsed_us : batch_size, GAZSI_JSON_PART_MAX - n);
+		from = part[p];
+		len[p] = n;
+	}
+	__syncthreads();
+	if (threadIdx.x == 0) {
+		/* A token may be hundreds of bytes: leave exactly the room it needs */
+		int max = GAZSI_RESPONSE_MAX;
+
+		for (int i = 0; i < GAZSI_JSON_PARTS; i++)
+			max -= len[i];
+		input_len = dev_put_input(out, req, it.req_length, max);
+	}
+	__syncthreads();
+	int n = dev_put_parts(out, input_len, len, p, from);
+	if (threadIdx.x != 0)
+		return;
+	ring->slots[it.slot_index].directory[it.record_index].resp_length = (uint32_t)n;
+}
+
 /*
- * Fixed status body, written from the device.
- *
- * Keeps the degraded path (no TensorRT engine loaded) honest: even here the
- * CPU never writes a payload byte.
+ * Fixed status body, for runs without a model. Written from the device, so even
+ * here the CPU never touches a payload byte.
  */
 __global__ static void gazsi_static_response_kernel(struct inference_ring_buffer *ring,
 						    struct inference_payload_plane *plane,
 						    const struct gazsi_batch_item *items,
-						    int batch_size,
-						    const char *status,
-						    int status_len)
+						    int batch_size)
 {
 	int b = blockIdx.x * blockDim.x + threadIdx.x;
 	if (b >= batch_size)
@@ -360,24 +577,9 @@ __global__ static void gazsi_static_response_kernel(struct inference_ring_buffer
 	char *out = pay->response + (size_t)it.record_index * GAZSI_RESPONSE_STRIDE;
 
 	const int max = GAZSI_RESPONSE_MAX;
-	int n = 0;
+	int n = dev_put_input(out, req, it.req_length, max - GAZSI_JSON_REST_MAX);
 
-	n += dev_put_str(out + n, "{\"input\":\"", max - n);
-
-	uint32_t rlen = it.req_length;
-	if (rlen > GAZSI_TOKENIZE_MAX)
-		rlen = GAZSI_TOKENIZE_MAX;
-	for (uint32_t i = 0; i < rlen && n < max; i++) {
-		char c = req[i];
-		if (c == '\0')
-			break;
-		out[n++] = c;
-	}
-
-	n += dev_put_str(out + n, "\",\"status\":\"", max - n);
-	for (int i = 0; i < status_len && n < max; i++)
-		out[n++] = status[i];
-	n += dev_put_str(out + n, "\"}", max - n);
+	n += dev_put_str(out + n, "\",\"status\":\"packet_only\"}", max - n);
 
 	if (n < GAZSI_RESPONSE_STRIDE)
 		out[n] = '\0';
@@ -394,68 +596,6 @@ __global__ static void gazsi_static_response_kernel(struct inference_ring_buffer
 /* ------------------------------------------------------------------ */
 /* Host launch wrappers                                               */
 /* ------------------------------------------------------------------ */
-
-/*
- * Device-resident copy of the fallback status string.
- *
- * A string literal lives in host memory, so it cannot be handed to a kernel.
- * One small device buffer is allocated on first use and reused; it holds a
- * status keyword, never request or result payload.
- */
-#define GAZSI_STATUS_MAX 64
-static char *g_d_status = NULL;
-static char *g_h_status = NULL;
-
-/*
- * Upload the status keyword for this call, unconditionally.
- *
- * An earlier version cached the last-uploaded string to skip the copy. That
- * was wrong across streams: the cache said "already present" while the copy
- * could still be pending on a different stream, so a kernel on this stream
- * could read stale bytes. The copy is 64 bytes on a path that only runs when
- * no engine is loaded, so always issuing it on the caller's stream is both
- * cheaper to reason about and correct by construction.
- *
- * The keyword is a fixed status token, never request or result payload.
- */
-static int gazsi_stage_status(const char *status, int *out_len, cudaStream_t stream)
-{
-	int len = 0;
-	while (status[len] != '\0' && len < GAZSI_STATUS_MAX - 1)
-		len++;
-
-	if (!g_d_status) {
-		if (cudaMalloc(&g_d_status, GAZSI_STATUS_MAX) != cudaSuccess) {
-			fprintf(stderr, "[GPU_PIPE] cudaMalloc status buffer failed\n");
-			return -1;
-		}
-		if (cudaHostAlloc(&g_h_status, GAZSI_STATUS_MAX, cudaHostAllocDefault) != cudaSuccess) {
-			fprintf(stderr, "[GPU_PIPE] cudaHostAlloc status staging failed\n");
-			cudaFree(g_d_status);
-			g_d_status = NULL;
-			return -1;
-		}
-	}
-
-	/*
-	 * Stage through a pinned buffer we own. An async copy requires its source
-	 * to stay valid until the copy completes, which a caller-supplied pointer
-	 * cannot promise.
-	 */
-	for (int i = 0; i < len; i++)
-		g_h_status[i] = status[i];
-	g_h_status[len] = '\0';
-
-	/* Copy len+1 bytes so the device buffer is NUL terminated */
-	if (cudaMemcpyAsync(g_d_status, g_h_status, (size_t)len + 1,
-			    cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-		fprintf(stderr, "[GPU_PIPE] status H2D failed\n");
-		return -1;
-	}
-
-	*out_len = len;
-	return 0;
-}
 
 extern "C" int gazsi_launch_tokenize(const struct inference_payload_plane *plane,
 				     const struct gazsi_batch_item *items,
@@ -517,7 +657,7 @@ extern "C" int gazsi_launch_format_results(struct inference_ring_buffer *ring,
 		return -1;
 	}
 
-	gazsi_format_kernel<<<1, batch_size, 0, (cudaStream_t)stream>>>(
+	gazsi_format_kernel<<<batch_size, FORMAT_THREADS, 0, (cudaStream_t)stream>>>(
 		ring, plane, items, batch_size,
 		d_output, d_token_counts, out_stride, elapsed_us);
 
@@ -529,27 +669,74 @@ extern "C" int gazsi_launch_format_results(struct inference_ring_buffer *ring,
 	return 0;
 }
 
+extern "C" int gazsi_launch_format_next_tokens(
+					struct inference_ring_buffer *ring,
+					struct inference_payload_plane *plane,
+					const struct gazsi_batch_item *items,
+					int batch_size,
+					const int64_t *d_next_token_ids,
+					const int32_t *d_token_counts,
+					const uint32_t *d_decode_offsets,
+					uint32_t decode_vocab_size,
+					const char *d_decode_bytes,
+					uint32_t decode_bytes_size,
+					long elapsed_us,
+					void *stream)
+{
+	if (!ring || !plane || !items || batch_size <= 0 ||
+	    !d_next_token_ids || !d_token_counts || !d_decode_offsets ||
+	    decode_vocab_size == 0 || !d_decode_bytes || decode_bytes_size == 0)
+		return -1;
+
+	gazsi_next_token_format_kernel<<<batch_size, FORMAT_THREADS, 0, (cudaStream_t)stream>>>(
+		ring, plane, items, batch_size, d_next_token_ids, d_token_counts,
+		d_decode_offsets, decode_vocab_size, d_decode_bytes,
+		decode_bytes_size, elapsed_us);
+
+	cudaError_t err = cudaGetLastError();
+	if (err != cudaSuccess) {
+		fprintf(stderr, "[GPU_PIPE] next-token format launch failed: %s\n",
+			cudaGetErrorString(err));
+		return -1;
+	}
+	return 0;
+}
+
 extern "C" int gazsi_launch_static_response(struct inference_ring_buffer *ring,
 					    struct inference_payload_plane *plane,
 					    const struct gazsi_batch_item *items,
 					    int batch_size,
-					    const char *status,
 					    void *stream)
 {
-	if (!ring || !plane || !items || !status || batch_size <= 0)
-		return -1;
-
-	int status_len = 0;
-	if (gazsi_stage_status(status, &status_len, (cudaStream_t)stream) != 0)
+	if (!ring || !plane || !items || batch_size <= 0)
 		return -1;
 
 	gazsi_static_response_kernel<<<1, batch_size, 0, (cudaStream_t)stream>>>(
-		ring, plane, items, batch_size, g_d_status, status_len);
+		ring, plane, items, batch_size);
 
 	cudaError_t err = cudaGetLastError();
 	if (err != cudaSuccess) {
 		fprintf(stderr, "[GPU_PIPE] static response launch failed: %s\n",
 			cudaGetErrorString(err));
+		return -1;
+	}
+	return 0;
+}
+
+extern "C" int gazsi_launch_host_round_trip(void *d_buf, void *h_buf, size_t width, size_t pitch,
+					    int rows, void *stream)
+{
+	if (!d_buf || !h_buf || width == 0 || pitch < width || rows <= 0)
+		return -1;
+
+	cudaStream_t s = (cudaStream_t)stream;
+	cudaError_t err = cudaMemcpy2DAsync(h_buf, width, d_buf, pitch, width, rows,
+					    cudaMemcpyDeviceToHost, s);
+	if (err == cudaSuccess)
+		err = cudaMemcpy2DAsync(d_buf, pitch, h_buf, width, width, rows,
+					cudaMemcpyHostToDevice, s);
+	if (err != cudaSuccess) {
+		fprintf(stderr, "[GPU_PIPE] host round trip failed: %s\n", cudaGetErrorString(err));
 		return -1;
 	}
 	return 0;
@@ -564,6 +751,13 @@ extern "C" int gazsi_reference_tokenize(const char *text, int64_t *input_ids,
 	for (int i = 0; i < seq_len; i++) {
 		input_ids[i] = 0;
 		attention_mask[i] = 0;
+	}
+
+	if (text) {
+		int gpt2_count = gazsi_parse_gpt2_ids(text, (uint32_t)strlen(text),
+						     input_ids, attention_mask, seq_len);
+		if (gpt2_count >= 0)
+			return gpt2_count;
 	}
 
 	input_ids[0] = GAZSI_TOKEN_CLS;

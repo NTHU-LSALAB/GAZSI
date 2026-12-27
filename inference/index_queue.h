@@ -39,7 +39,7 @@ static inline int cpu_iq_pop(struct index_queue *q)
     for (;;) {
         h = __atomic_load_n((uint32_t *)&q->head, __ATOMIC_ACQUIRE);
         t = __atomic_load_n((uint32_t *)&q->tail, __ATOMIC_ACQUIRE);
-        if (h >= t)
+        if ((int32_t)(t - h) <= 0) /* the counters may wrap */
             return -1;
         if (__atomic_compare_exchange_n((uint32_t *)&q->head, &h, h + 1,
                                          false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))

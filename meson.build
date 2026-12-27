@@ -17,9 +17,16 @@ app_dependencies += doca_gpu_dep
 app_dependencies += dependency_gpunetio_device
 
 # Add TensorRT dependencies
+# Set TENSORRT_ROOT when TensorRT is not installed under /usr
+tensorrt_root = run_command('sh', '-c', 'echo ${TENSORRT_ROOT:-/usr}', check : true).stdout().strip()
 tensorrt_dep = declare_dependency(
-	compile_args : ['-I/usr/include/x86_64-linux-gnu'],
-	link_args : ['-lnvinfer', '-lnvinfer_plugin']
+	compile_args : ['-I' + tensorrt_root + '/include/x86_64-linux-gnu'],
+	link_args : [
+		'-L' + tensorrt_root + '/lib/x86_64-linux-gnu',
+		'-Wl,-rpath,' + tensorrt_root + '/lib/x86_64-linux-gnu',
+		'-lnvinfer',
+		'-lnvinfer_plugin',
+	]
 )
 app_dependencies += tensorrt_dep
 

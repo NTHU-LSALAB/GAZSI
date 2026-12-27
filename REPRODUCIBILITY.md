@@ -1,133 +1,61 @@
-# Reproducing the GAZSI Evaluation
+# Reproducing the GAZSI evaluation
 
-This document records the experimental settings used for the paper.
+Build the GPU service and host programs as described in the [README](README.md). Choose the workload and dispatch settings below, then compare the results with the [measurements](data/evaluation/README.md).
 
-## Platform
+## Service and Baseline
 
-- GPU: NVIDIA Tesla V100 PCIe, 16 GB
-- Network device: NVIDIA BlueField-3 with integrated ConnectX-7
-- Host: Intel Xeon E5-2648L v2, 125 GB memory
-- Operating system: Ubuntu 24.04
-- CUDA Toolkit: 12.5
-- TensorRT: 10.4.0
-- DOCA SDK: 2.9.3008
-- NVIDIA GPU driver: 580.126.20
-- mlx5_core driver: 26.01-1.0.0
-- BlueField-3/ConnectX-7 firmware: 32.43.3608
+Use the same FP16 TensorRT engine for a given model on both services. The input length is 128 tokens with a dynamic batch dimension from 1 through 8. Choose the GPU and NIC through local settings. Run each service separately. Start each configuration in a clean environment so that unused dispatch settings are unset.
 
-The client uses ordinary HTTP/1.1 sockets. GAZSI receives traffic through the
-BlueField data path, while the kernel TCP comparison terminates the same request
-workload in the host Linux TCP stack. The reported GAZSI launch uses four receive
-queues.
+~~~sh
+export GAZSI_WAIT_RULE=best GAZSI_BATCH_OVERLAP=1 GAZSI_SPIN_WAIT=0
+export GAZSI_SLICED_IO=1 GAZSI_QUIESCE_DATAPLANE=0
+./build-service/build/gpu_packet_processing/GAZSI -g "$GPU_PCI" -n "$NIC_PCI" -q 2 -s -e "$ENGINE"
+~~~
 
-## Service configuration
+On the host, use the optimized path with pinned buffers, asynchronous transfers and CUDA Graphs. The second command is the separate BERT-base experiment with a pipeline depth of two.
 
-- Service slots: 256
-- Allocation per slot: 5,248 bytes
-- Packed records per slot: at most 4
-- Model sequence length: 128
-- Maximum model batch size: 8
+~~~sh
+./build-host/baseline_trt -O -e "$ENGINE" -p "$SERVICE_PORT" --max-batch 8 --batch-wait-us 0
+./build-host/baseline_pipelined -O -e "$ENGINE" -p "$SERVICE_PORT" --max-batch 8 --batch-wait-us 0 --pipeline 2
+~~~
 
-## Workloads and measurements
+For the single-request host use --max-batch 1 with no wait. For the waiting host use --max-batch 8 --batch-wait-us 2000. The optional XLIO comparison uses the batching host with the epoll compatibility library built from baseline/epoll_pwait2.c loaded ahead of XLIO.
 
-The primary concurrency sweep uses FP16 BERT-base with 1, 2, 4, 8, 16, and 32
-concurrent requests. Each run uses five seconds of warmup followed by 15 seconds
-of measurement, with five independent runs per condition. GAZSI and the kernel
-TCP comparison use the same workload-specific whitespace and hash transformation.
-This transformation is not a general tokenizer.
+| GAZSI setting | Overrides to the above environment |
+|---|---|
+| Adaptive dispatch | Leave the fixed target unset. |
+| Immediate dispatch | GAZSI_FIXED_BATCH=8 and GAZSI_FIXED_MAX_WAIT_US=0 |
+| One request | GAZSI_FIXED_BATCH=1 and GAZSI_FIXED_MAX_WAIT_US=0 |
+| Fixed size 4 or 8 | GAZSI_FIXED_BATCH=4 or 8 and GAZSI_FIXED_MAX_WAIT_US=2000 |
+| Separate long-budget check | Change the fixed-size budget to 100000 microseconds. |
+| Tensor staging | Add GAZSI_HOST_STAGING=1 to immediate dispatch. |
+| Pause packet processing through inference | Set GAZSI_SLICED_IO=0 and GAZSI_QUIESCE_DATAPLANE=1 with immediate dispatch. Keep two receive queues for the ablation. |
+| Waiting rule only | For both adaptive and immediate dispatch, set GAZSI_NETWORK_LEAD_US=-1 and GAZSI_BATCH_OVERLAP=0. |
+| Instrumented trace | Add GAZSI_BATCH_TRACE=1 to the specified policy in a separate run. |
 
-| Study | Tested conditions | Duration |
-| --- | --- | --- |
-| Payload size | 5, 50, 100, 250, and 500 bytes at concurrency 1, 8, 16, and 32 | 15 s |
-| Dispatch | Adaptive and fixed targets 1, 4, and 8 at concurrency 2, 8, and 32 | 15 s |
-| VMA | Concurrency 2, 4, 8, 16, and 32 | 15 s |
-| Burst | Concurrency changes from 4 to 32 or 64 and returns to 4 | 2 s per phase |
-| Cross-model | FP16 BERT-base, GPT-2, and GPT-2-Large at concurrency 16 | 15 s |
+For the fixed targets in the original Figure 9, the initial collection is capped at the target. Fixed-1 takes one request and dispatches immediately. The original Figure 9 used four receive queues and paused packet processing throughout inference. The [original dispatch controls](https://github.com/NTHU-LSALAB/GAZSI/commit/ec3ec72ecca65821f33629e0bea9c5f72c8a4bd6) document the target and budget for that study. The revised comparison uses two receive queues and resumes reception before inference completes. The fixed wait budget applies to the entire batch. A fixed target can fill before its budget expires. The adaptive rule evaluates the expected benefit of a wait after collecting requests already available. A full next batch may be prepared early. Model execution remains serial across the two batches.
 
-GAZSI, Baseline, and VMA use `wrk --latency` for HTTP load tests. ApacheBench is
-not used. The primary sweep uses one client thread at concurrency 1, two at 2, and
-four threads at higher concurrency, with a five-second request timeout. The
-15-second payload and dispatch runs use up to four client threads.
+## Inputs and measurements
 
-The primary concurrency sweep and cross-model comparison use five independent
-runs per condition and report the arithmetic mean and sample standard deviation.
-The dispatch study in the original Figure 9 also uses five independent runs per
-condition. Its per-batch traces come from one separate run per condition.
-The separate Triton reference measurements also use five runs. The shared-GPU
-model-kernel comparison uses three profile comparisons. Other results use one
-recorded run or trace, as identified in the manuscript. Samples within one trace
-are not counted as independent runs.
+Use HTTP GET on /inference with the query parameter d. The BERT-base request uses **What+is+the+sentiment+of+this+review**. For the POST comparison use the same text with spaces and the JSON body **{"prompt":"What is the sentiment of this review"}** at /inference. Use immediate dispatch for both methods. The returned BERT-base response contains the token count and selected embedding samples.
 
-Response time is measured at the client from request issue until the complete
-response arrives. Response-time percentiles for the HTTP socket measurements
-are taken from `wrk`; the separate Triton measurements use its client tools.
-GAZSI and Baseline burst results report the median of the first five samples in
-each phase of their recorded traces. Triton burst results report the mean and
-sample standard deviation of phase medians from five runs.
+For decoder models each request carries token identifiers and makes one next-token prediction. Set GAZSI_GPT2_DECODE_TABLE to the matching model's lookup table on both services. The table starts with the eight bytes GZGPT2D1, followed by a vocabulary count of 50257, the byte count, 50258 offsets and the concatenated decoded bytes. Counts and offsets use 32-bit little-endian unsigned integers. The bounded table covers the input and output identifiers of these requests.
 
-## Dispatch policies in the original Figure 9
+| Model | Value of d | Expected next-token identifier |
+|---|---|---|
+| GPT-2 | ids:464,2068,7586,21831,18045,625,262,16931 | 11 |
+| GPT-2-Large | ids:464,2068,7586,21831,18045,625,262,16931 | 3290 |
+| Qwen2.5-1.5B | ids:785,3974,13876,38835,34208,916,279,15678 | 5562 |
+| Qwen2.5-3B | ids:785,3974,13876,38835,34208,916,279,15678 | 5562 |
 
-Environment variables select the dispatch policy when the server starts.
+Check responses before timing. For steady load, use one outstanding request per connection, up to four client threads, five seconds of warm-up, a fifteen-second measurement and a five-second timeout. Use 1, 2, 4, 8 and 16 connections, plus 32 for BERT-base. Restart the service for each run. Compare the two immediate-dispatch paths to control batching, then compare the complete service with the same host configuration. Use the matched pipeline runs for the pipelined-host comparison. Section 4 and Appendix A give the platform, repeat counts and additional workload schedules.
 
-| Condition | Environment |
-| --- | --- |
-| Adaptive | `GAZSI_FIXED_BATCH` unset or `0` |
-| Fixed-1 | `GAZSI_FIXED_BATCH=1` |
-| Fixed-4 | `GAZSI_FIXED_BATCH=4 GAZSI_FIXED_MAX_WAIT_US=2000` |
-| Fixed-8 | `GAZSI_FIXED_BATCH=8 GAZSI_FIXED_MAX_WAIT_US=2000` |
+## Interpreting the measurements
 
-Leave `GAZSI_GREEDY` and `GAZSI_ENABLE_PACKING` unset in all four conditions.
+Appendix A records the settings used for each workload. The current implementation incorporates adaptive dispatch, early preparation of full batches and recognition of repeated requests while the model is running.
 
-A fixed target limits the first collection of ready requests and every later
-one. Fixed-1 therefore dispatches one request per batch and adds no wait. For
-Fixed-4 and Fixed-8, the wait begins after the first collection returns at least
-one request. The 2,000 µs budget covers the whole batch and does not restart when
-more requests arrive. The server checks for new requests every 100 µs until the
-target or the deadline is reached. The budget is not a hard real-time limit,
-because scheduling delays and the final check can extend a wait slightly. A
-budget of `0` dispatches without waiting.
+Use the [main series](data/evaluation/main/) for the batching host and the separate pipeline series for the pipelined comparison. See the [data guide](data/evaluation/README.md) for the statistical unit and the uncertainty estimates. Verify the revised measurement files from the repository root.
 
-A separate test ran Fixed-4 and Fixed-8 with `GAZSI_FIXED_MAX_WAIT_US` unset. Each
-batch then waits for up to 1,000 sleeps of 100 µs. This is nominally 100 ms, and
-sleep and polling overhead can make the elapsed wait longer. Figure 9 does not
-include these results.
-
-Setting `GAZSI_BATCH_TRACE` to any value logs the size and wait of every batch.
-Leave it unset when measuring throughput or response time. A packed slot holds up
-to four requests and is never split, so the server rejects `GAZSI_ENABLE_PACKING`
-with a fixed target from 1 to 3.
-
-The original Figure 9 was measured with four receive queues and an executable
-whose SHA-256 begins with `3f0f094f43eb`. That executable also paused packet
-processing during inference. The controls above reproduce the fixed-target
-dispatch settings. The packet-processing pause is specific to the measured build.
-
-## Measurement data
-
-The [evaluation data supplement](data/evaluation/README.md) provides processed
-[observations from individual runs and profile comparisons](data/evaluation/run_measurements.csv)
-and [statistical summaries with 95% confidence intervals](data/evaluation/summary_ci95.csv)
-for the repeated experiments listed there. Its README describes the experiment
-coverage, units, sampling units, and interval calculation. Figure error bars
-retain their stated definition as sample standard deviations.
-
-## Kernel TCP comparison
-
-The comparison server is implemented in
-[`baseline/baseline_trt.cpp`](baseline/baseline_trt.cpp). It uses Linux kernel
-TCP, a nonblocking `epoll` loop, pinned host buffers, asynchronous H2D and D2H
-copies, a nonblocking CUDA stream, TensorRT batch size one, and a captured CUDA
-Graph spanning the transfers and model execution. Request parsing, the
-workload-specific hash transformation, and response construction execute on the
-CPU. DPDK, `io_uring`, and GPUDirect RDMA are not part of this kernel TCP
-configuration because they change its networking, host-I/O, or data-placement
-boundary. VMA is evaluated separately with the same server as the
-socket-preserving kernel-bypass reference.
-
-## Building and running
-
-The project build and application arguments are documented in
-[`README.md`](README.md). Baseline-specific instructions are in
-[`baseline/README.md`](baseline/README.md). The source-tree comparison check is
-[`tests/ab_perf.sh`](tests/ab_perf.sh). Its comparison checkout must be supplied
-with `--base` or `GAZSI_BASE_DIR`.
+~~~sh
+sha256sum -c measurements.sha256
+~~~

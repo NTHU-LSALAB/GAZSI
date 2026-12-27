@@ -74,7 +74,6 @@ static uint32_t queue_depth(const struct index_queue *q)
 static void ring_reset(struct inference_ring_buffer *ring)
 {
 	memset(ring, 0, sizeof(*ring));
-	queue_reset(&ring->free_pool);
 	queue_reset(&ring->request_queue);
 	queue_reset(&ring->response_queue);
 }
@@ -95,8 +94,6 @@ static void test_host_claim(struct inference_ring_buffer *ring)
 	CHECK(gazsi_claim_request_slot(ring) == 5, "live entry not claimed");
 	CHECK(ring->slots[5].ready == UVM_STATUS_PROCESSING,
 	      "claimed slot state %u, want PROCESSING", ring->slots[5].ready);
-	CHECK(queue_depth(&ring->free_pool) == 0,
-	      "free_pool grew to %u on a successful claim", queue_depth(&ring->free_pool));
 
 	/*
 	 * A stale entry (slot already owned elsewhere — here the scan-mode
@@ -109,9 +106,6 @@ static void test_host_claim(struct inference_ring_buffer *ring)
 	CHECK(gazsi_claim_request_slot(ring) == -1, "stale entry was claimed");
 	CHECK(ring->slots[7].ready == UVM_STATUS_PROCESSING,
 	      "stale slot state changed to %u", ring->slots[7].ready);
-	CHECK(queue_depth(&ring->free_pool) == 0,
-	      "REGRESSION: stale entry pushed %u index(es) to free_pool",
-	      queue_depth(&ring->free_pool));
 
 	/* The bug's actual shape: one slot queued twice. */
 	ring_reset(ring);
@@ -121,10 +115,6 @@ static void test_host_claim(struct inference_ring_buffer *ring)
 
 	CHECK(gazsi_claim_request_slot(ring) == 11, "first of a duplicate pair not claimed");
 	CHECK(gazsi_claim_request_slot(ring) == -1, "duplicate entry claimed twice");
-	CHECK(queue_depth(&ring->free_pool) == 0,
-	      "REGRESSION: duplicate entry published slot 11 to free_pool (depth %u); "
-	      "the owner will publish it too, so two requests would share it",
-	      queue_depth(&ring->free_pool));
 
 	/* A stale entry must not hide a live one behind it. */
 	ring_reset(ring);
@@ -134,18 +124,12 @@ static void test_host_claim(struct inference_ring_buffer *ring)
 	cpu_iq_push(&ring->request_queue, 9);
 
 	CHECK(gazsi_claim_request_slot(ring) == 9, "live entry behind a stale one was lost");
-	CHECK(queue_depth(&ring->free_pool) == 0,
-	      "REGRESSION: free_pool depth %u after skipping a stale entry",
-	      queue_depth(&ring->free_pool));
 
 	/* Out-of-range index: dropped, never indexed into slots[]. */
 	ring_reset(ring);
 	cpu_iq_push(&ring->request_queue, INFERENCE_RING_SIZE + 3);
 
 	CHECK(gazsi_claim_request_slot(ring) == -1, "out-of-range entry was claimed");
-	CHECK(queue_depth(&ring->free_pool) == 0,
-	      "out-of-range entry pushed to free_pool (depth %u)",
-	      queue_depth(&ring->free_pool));
 
 	/* Empty queue is not an error. */
 	ring_reset(ring);
@@ -220,9 +204,6 @@ static void test_device_claim(void)
 
 	CHECK(res[3] == 0, "out-of-range index was claimed");
 
-	CHECK(queue_depth(&ring->free_pool) == 0,
-	      "REGRESSION: stale TX entries pushed %u index(es) to free_pool",
-	      queue_depth(&ring->free_pool));
 
 	CUDA_OK(cudaFree(res));
 	CUDA_OK(cudaFree(idx));

@@ -19,6 +19,7 @@
 #ifndef GAZSI_GPU_PIPELINE_H
 #define GAZSI_GPU_PIPELINE_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "ring_buffer.h"
 
@@ -27,6 +28,8 @@
 #define GAZSI_TOKEN_SEP      102
 #define GAZSI_TOKEN_BASE     1000
 #define GAZSI_TOKEN_MODULO   20000
+#define GAZSI_GPT2_VOCAB_SIZE 50257
+#define GAZSI_GPT2_EOT_ID     50256
 
 /*
  * One batch element. Pure metadata: identifies where in the device payload
@@ -92,11 +95,29 @@ int gazsi_launch_format_results(struct inference_ring_buffer *ring,
 			       void *stream);
 
 /*
- * Write a fixed status body into a slot's response arena from the device.
+ * Format a GPT-2 language-model result into the device-resident response.
  *
- * Used for the no-model fallback and error paths. Exists so that even the
- * degraded paths never have the CPU write payload bytes.
- *
+ * Requests for this path use the wire form `ids:<id0>,<id1>,...`, where the
+ * IDs were produced by the official GPT-2 tokenizer on the client. TensorRT
+ * returns one next-token ID per batch element. The decode table contains
+ * JSON-escaped token text, so the GPU can copy a readable token into the HTTP
+ * body without moving request or result payload through host memory.
+ */
+int gazsi_launch_format_next_tokens(struct inference_ring_buffer *ring,
+				    struct inference_payload_plane *plane,
+				    const struct gazsi_batch_item *items,
+				    int batch_size,
+				    const int64_t *d_next_token_ids,
+				    const int32_t *d_token_counts,
+				    const uint32_t *d_decode_offsets,
+				    uint32_t decode_vocab_size,
+				    const char *d_decode_bytes,
+				    uint32_t decode_bytes_size,
+				    long elapsed_us,
+				    void *stream);
+
+/*
+ * Write a fixed status body into each response arena, for runs without a model.
  * Asynchronous on `stream`.
  *
  * @return 0 on success, -1 on invalid arguments or launch failure
@@ -105,8 +126,21 @@ int gazsi_launch_static_response(struct inference_ring_buffer *ring,
 				 struct inference_payload_plane *plane,
 				 const struct gazsi_batch_item *items,
 				 int batch_size,
-				 const char *status,
 				 void *stream);
+
+/*
+ * Ablation only (GAZSI_HOST_STAGING): copy `rows` rows of `width` bytes, `pitch`
+ * bytes apart in device memory, into packed pinned host memory and back to the
+ * same device addresses. The bytes and their location are unchanged; only the
+ * round trip is added. The host never dereferences them.
+ *
+ * Asynchronous on `stream`; adds no synchronization point. `h_buf` must hold
+ * width * rows bytes and stay valid until the stream has drained.
+ *
+ * @return 0 on success, -1 on invalid arguments or copy failure
+ */
+int gazsi_launch_host_round_trip(void *d_buf, void *h_buf, size_t width, size_t pitch,
+				 int rows, void *stream);
 
 /*
  * Host reference tokenizer, exposed for the equivalence test only.

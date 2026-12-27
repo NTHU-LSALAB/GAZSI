@@ -3,11 +3,17 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#include <rte_cycles.h>
+#include <rte_spinlock.h>
 #include "cpu_rss.h"
 #include "doca33_compat.h"  /* DOCA33-COMPAT: build only */
 #include "session.h"
 
 DOCA_LOG_REGISTER(TCP_CPU_RSS);
+
+/* Each receive queue has a thread for its handshakes, and two connections may share a record:
+ * the GPU can read one while it is written, but two writers would mix theirs. */
+static rte_spinlock_t conn_opens_lock = RTE_SPINLOCK_INITIALIZER;
 
 int tcp_cpu_rss_func(void *lcore_args)
 {
@@ -58,6 +64,11 @@ int tcp_cpu_rss_func(void *lcore_args)
 	while (DOCA_GPUNETIO_VOLATILE(force_quit) == false) {
 		int num_rx_packets = rte_eth_rx_burst(port_id, queue_id, rx_packets, TCP_PACKET_MAX_BURST_SIZE);
 
+		if (num_rx_packets == 0) { /* only handshakes arrive here */
+			rte_delay_us_sleep(50);
+			continue;
+		}
+
 		for (int i = 0; i < num_rx_packets; i++) {
 			const struct rte_mbuf *pkt = rx_packets[i];
 			const struct rte_tcp_hdr *tcp_hdr = extract_tcp_hdr(pkt);
@@ -86,7 +97,7 @@ int tcp_cpu_rss_func(void *lcore_args)
 				log_tcp_flag(pkt, "SYN");
 				result = create_tcp_session(queue_id, pkt, tcp_queues->port, tcp_queues->rxq_pipe_gpu, tcp_queues->ring);
 				if (result != DOCA_SUCCESS)
-					goto error;
+					continue; /* no reply: the client tries again */
 			} else {
 				DOCA_LOG_WARN("Unexpected TCP packet flags: 0x%x, expected SYN/RST/FIN",
 					      tcp_hdr->tcp_flags);
@@ -112,12 +123,6 @@ int tcp_cpu_rss_func(void *lcore_args)
 	free(tx_packets);
 
 	return 0;
-error:
-
-	free(rx_packets);
-	free(tx_packets);
-
-	return -1;
 }
 
 const struct rte_tcp_hdr *extract_tcp_hdr(const struct rte_mbuf *packet)
@@ -169,17 +174,19 @@ doca_error_t create_tcp_session(const uint16_t queue_id,
 	ret = rte_hash_add_key_data(tcp_session_table, &session_entry->key, session_entry);
 	if (ret != 0) {
 		DOCA_LOG_ERR("Couldn't add new hash key data err %d", ret);
+		disable_tcp_gpu_offload(port, queue_id, session_entry);
+		rte_free(session_entry);
 		return DOCA_ERROR_DRIVER;
 	}
 
 	if (ring) {
 		const struct rte_tcp_hdr *tcp = extract_tcp_hdr(pkt);
 		const struct rte_ipv4_hdr *ip = rte_pktmbuf_mtod_offset(pkt, const struct rte_ipv4_hdr *, sizeof(struct rte_ether_hdr));
-		uint32_t ch = ip->src_addr ^ ip->dst_addr;
-		ch ^= (uint32_t)tcp->src_port ^ (uint32_t)tcp->dst_port;
-		ch ^= (ch >> 16);
 		uint32_t client_isn = rte_be_to_cpu_32(tcp->sent_seq);
-		gpu_conn_table_init_entry(ring, ch, 1001, client_isn + 1);
+		rte_spinlock_lock(&conn_opens_lock);
+		conn_opened(ring->conn_opens, conn_open_key(ip->src_addr, tcp->src_port, tcp->dst_port), ip->dst_addr,
+			    client_isn + 1);
+		rte_spinlock_unlock(&conn_opens_lock);
 	}
 
 	return DOCA_SUCCESS;
@@ -199,10 +206,9 @@ void destroy_tcp_session(const uint16_t queue_id, const struct rte_mbuf *pkt, st
 	if (ring) {
 		const struct rte_tcp_hdr *tcp = extract_tcp_hdr(pkt);
 		const struct rte_ipv4_hdr *ip = rte_pktmbuf_mtod_offset(pkt, const struct rte_ipv4_hdr *, sizeof(struct rte_ether_hdr));
-		uint32_t ch = ip->src_addr ^ ip->dst_addr;
-		ch ^= (uint32_t)tcp->src_port ^ (uint32_t)tcp->dst_port;
-		ch ^= (ch >> 16);
-		gpu_conn_table_clear_entry(ring, ch);
+		rte_spinlock_lock(&conn_opens_lock);
+		conn_closed(ring->conn_opens, conn_open_key(ip->src_addr, tcp->src_port, tcp->dst_port), ip->dst_addr);
+		rte_spinlock_unlock(&conn_opens_lock);
 	}
 
 	rte_hash_del_key(tcp_session_table, &key);
@@ -219,7 +225,7 @@ void log_tcp_flag(const struct rte_mbuf *packet, const char *flags)
 
 	inet_ntop(AF_INET, &ipv4_hdr->src_addr, src_addr, INET_ADDRSTRLEN);
 	inet_ntop(AF_INET, &ipv4_hdr->dst_addr, dst_addr, INET_ADDRSTRLEN);
-	DOCA_LOG_INFO("Received %s for TCP %s:%d>%s:%d",
+	DOCA_LOG_DBG("Received %s for TCP %s:%d>%s:%d",
 		      flags,
 		      src_addr,
 		      htons(tcp_hdr->src_port),
@@ -339,42 +345,63 @@ struct rte_mbuf *create_ack_packet(const struct rte_mbuf *src_packet, struct rte
 		ws_opt[1] = RTE_TCP_OPT_WND_SCALE_nbytes;
 		ws_opt[2] = 7; // pick a scale
 
-		const uint8_t *src_tcp_option = (uint8_t *)&src_tcp_hdr[1];
-		const uint8_t *src_tcp_options_end = src_tcp_option + 4 * src_tcp_hdr->data_off;
-		uint32_t opt_len = 0;
+		const uint8_t *src_packet_start = rte_pktmbuf_mtod(src_packet, const uint8_t *);
+		const uint8_t *src_packet_end = src_packet_start + rte_pktmbuf_data_len(src_packet);
+		const uint8_t *src_tcp_option = (const uint8_t *)&src_tcp_hdr[1];
+		size_t src_tcp_hdr_len = (size_t)(src_tcp_hdr->data_off >> 4) * 4;
+		const uint8_t *src_tcp_options_end;
+
+		/*
+		 * data_off stores the complete TCP header length in 32-bit words in
+		 * its high nibble.  The option cursor already starts after the fixed
+		 * header, so adding 4 * data_off here would walk past the packet and
+		 * can spin forever on an unknown byte before the SYN-ACK is queued.
+		 */
+		if (src_tcp_hdr_len < sizeof(*src_tcp_hdr)) {
+			DOCA_LOG_ERR("Invalid TCP data offset 0x%x", src_tcp_hdr->data_off);
+			goto release_dst;
+		}
+		src_tcp_options_end = (const uint8_t *)src_tcp_hdr + src_tcp_hdr_len;
+		if (src_tcp_options_end > src_packet_end) {
+			DOCA_LOG_ERR("TCP options extend past packet data");
+			goto release_dst;
+		}
 
 		while (src_tcp_option < src_tcp_options_end) {
-			DOCA_LOG_DBG("Processing TCP Option 0x%x", *src_tcp_option);
-			switch (*src_tcp_option) {
-			case RTE_TCP_OPT_END:
-				src_tcp_option = src_tcp_options_end; // end loop
+			uint8_t option_kind = src_tcp_option[0];
+			size_t remaining = (size_t)(src_tcp_options_end - src_tcp_option);
+			uint8_t option_len;
+
+			DOCA_LOG_DBG("Processing TCP Option 0x%x", option_kind);
+			if (option_kind == RTE_TCP_OPT_END)
 				break;
-			case RTE_TCP_OPT_NOP:
+			if (option_kind == RTE_TCP_OPT_NOP) {
 				++src_tcp_option;
-				break;
-			case RTE_TCP_OPT_MSS:
-				opt_len = *src_tcp_option;
-				src_tcp_option += 4; // don't care
-				break;
-			case RTE_TCP_OPT_WND_SCALE:
-				src_tcp_option += 3; // don't care
-				break;
-			case RTE_TCP_OPT_SACK_PERMITTED:
-				src_tcp_option += 2; // don't care
-				break;
-			case RTE_TCP_OPT_SACK:
-				opt_len = *src_tcp_option; // variable length; don't care
-				src_tcp_option += opt_len;
-				break;
-			case RTE_TCP_OPT_TIMESTAMP: {
+				continue;
+			}
+			if (remaining < 2) {
+				DOCA_LOG_ERR("Truncated TCP option header");
+				goto release_dst;
+			}
+
+			option_len = src_tcp_option[1];
+			if (option_len < 2 || option_len > remaining) {
+				DOCA_LOG_ERR("Invalid TCP option length %u for kind %u", option_len, option_kind);
+				goto release_dst;
+			}
+
+			if (option_kind == RTE_TCP_OPT_TIMESTAMP) {
 				const uint8_t *src_tsval = src_tcp_option + 2;
 				uint8_t *dst_tsecr = ts_opt + 6;
 
+				if (option_len != RTE_TCP_OPT_TIMESTAMP_nbytes) {
+					DOCA_LOG_ERR("Invalid TCP timestamp option length %u", option_len);
+					goto release_dst;
+				}
 				memcpy(dst_tsecr, src_tsval, 4);
-				src_tcp_option += 10;
-				break;
 			}
-			}
+
+			src_tcp_option += option_len;
 		}
 	} /* tcp options */
 

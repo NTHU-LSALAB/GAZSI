@@ -6,9 +6,8 @@
  *
  * request_queue and response_queue carry slot indices, but the thing that
  * actually confers ownership of a slot is winning the CAS on slot->ready. The
- * two can disagree: the host runs a scan mode that claims PARAM_READY slots
- * without consulting request_queue, and either queue can still hold an index
- * for a slot that has since moved on. Such an entry is stale.
+ * two can disagree: either queue can still hold an index for a slot that has
+ * since moved on. Such an entry is stale.
  *
  * A stale entry must be DROPPED and nothing else. The tempting alternative —
  * "the slot came from a queue, so hand it back to free_pool" — publishes a slot
@@ -53,7 +52,7 @@ static inline int gazsi_claim_request_slot(struct inference_ring_buffer *ring)
 						&expected, UVM_STATUS_PROCESSING,
 						false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
 			return idx;
-		/* Stale entry. Drop it — do NOT touch free_pool. */
+		/* Stale entry. Drop it — it is not ours to free. */
 	}
 }
 

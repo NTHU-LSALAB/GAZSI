@@ -39,6 +39,12 @@ static inline uint8_t encode_data_off(size_t tcp_option_array_len)
 	return (uint8_t)((5 + tcp_option_array_len / 4) << 4);
 }
 
+/* Mirrors the receive-side expression in tcp/cpu_rss.c */
+static inline size_t decode_data_off(uint8_t data_off)
+{
+	return (size_t)(data_off >> 4) * 4;
+}
+
 /* Mirrors the flag construction in tcp/cpu_rss.c */
 static inline uint8_t encode_flags(uint8_t src_flags)
 {
@@ -78,6 +84,17 @@ int main(void)
 	/* The unshifted form the bug produced must be distinguishable */
 	CHECK(encode_data_off(20) != (uint8_t)(5 + 20 / 4),
 	      "shifted and unshifted encodings must differ");
+	CHECK(decode_data_off(0x50) == 20,
+	      "data_off 0x50: decoded header is %zu bytes, expected 20",
+	      decode_data_off(0x50));
+	CHECK(decode_data_off(0xA0) == 40,
+	      "data_off 0xA0: decoded header is %zu bytes, expected 40",
+	      decode_data_off(0xA0));
+	CHECK(decode_data_off(0xA0) - sizeof(struct rte_tcp_hdr) == 20,
+	      "data_off 0xA0: decoded options are %zu bytes, expected 20",
+	      decode_data_off(0xA0) - sizeof(struct rte_tcp_hdr));
+	CHECK(decode_data_off(0xA0) != (size_t)4 * 0xA0,
+	      "decoded header must not multiply the encoded byte directly");
 
 	/* --- tcp_flags: built from scratch, no stale bits --- */
 	/* SYN in, no ACK: reply is SYN|ACK */

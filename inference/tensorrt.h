@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 #include <string>
 // Use a forward declaration (void*) to hide TensorRT implementation details
@@ -54,6 +56,7 @@ void simple_tokenize_and_infer_with_context(TensorRT_Model_t* model, int context
 struct inference_ring_buffer;
 struct inference_payload_plane;
 struct gazsi_batch_item;
+struct gazsi_stage_trace;
 
 /**
  * Outcome of a device-resident batch.
@@ -108,6 +111,7 @@ static inline int gazsi_infer_is_fatal(int rc) { return rc == GAZSI_INFER_ERR_FA
  * @param d_items Device-readable batch descriptors (batch_size elements).
  * @param batch_size Number of records in the batch (1-8).
  * @param out_elapsed_us Measured tokenize+inference time, microseconds.
+ * @param trace Stage trace of an explanatory run, NULL otherwise.
  * @return GAZSI_INFER_OK, GAZSI_INFER_ERR_BATCH (this batch is unusable,
  *         serving continues) or GAZSI_INFER_ERR_FATAL (stop serving).
  */
@@ -116,7 +120,55 @@ int batch_infer_device_resident(TensorRT_Model_t* model,
                                 struct inference_payload_plane* plane,
                                 const struct gazsi_batch_item* d_items,
                                 int batch_size,
-                                long* out_elapsed_us);
+                                long* out_elapsed_us,
+                                struct gazsi_stage_trace* trace);
+
+/**
+ * @brief The same batch in two halves, so that the next one can be queued behind it.
+ *
+ * Two batches use set_index 0 and 1 in turn. Submit starts the tokenizer and the
+ * model; with behind = 1 the model waits on the GPU for the one still running.
+ * batch_model_done() returns 1 once the model of a set has ended, 0 before, -1 on
+ * failure, and batch_model_pause() is one step of the wait for it: a short sleep, or
+ * nothing much once the end is near. Finish writes the responses; with followed = 1
+ * while the next model runs.
+ *
+ * enable_batch_overlap() must be called BEFORE init_cuda_graphs_device_resident().
+ * batch_overlap_ready() tells afterwards whether both sets can be used.
+ */
+void enable_batch_overlap(void);
+int batch_overlap_ready(void);
+int batch_submit_device_resident(TensorRT_Model_t* model,
+                                 struct inference_payload_plane* plane,
+                                 const struct gazsi_batch_item* d_items,
+                                 int batch_size, int set_index, int behind,
+                                 struct gazsi_stage_trace* trace);
+int batch_model_done(int set_index);
+void batch_model_pause(int set_index);
+int batch_finish_device_resident(TensorRT_Model_t* model,
+                                 struct inference_ring_buffer* ring,
+                                 struct inference_payload_plane* plane,
+                                 const struct gazsi_batch_item* d_items,
+                                 int batch_size, int set_index, int followed,
+                                 long* out_elapsed_us,
+                                 struct gazsi_stage_trace* trace);
+
+/** @brief Spin during the whole model run instead of sleeping through most of it. */
+void enable_spin_wait(void);
+
+/**
+ * @brief Ablation: route the prepared model input and the model output fields
+ *        the response needs through pinned host memory once per batch.
+ *
+ * Must be called BEFORE init_cuda_graphs_device_resident(), which allocates the
+ * batch buffers. Everything else on the data path is unchanged.
+ */
+void enable_host_staging(void);
+
+/**
+ * @brief Bytes the staging copies moved so far, counted per direction.
+ */
+void get_host_staging_totals(uint64_t* requests, uint64_t* d2h_bytes, uint64_t* h2d_bytes);
 
 /**
  * @brief Pre-capture CUDA Graphs for device-resident batch inference.

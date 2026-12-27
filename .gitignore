@@ -18,6 +18,9 @@ models/
 baseline/*
 !baseline/README.md
 !baseline/baseline_trt.cpp
+!baseline/baseline_pipelined.cpp
+!baseline/epoll_pwait2.c
+!baseline/model_support/
 benchmark_results/
 docs/
 tools/
@@ -78,3 +81,5 @@ bak/
 *.tmp
 *.temp
 .cache/
+/build-service/
+/build-host/

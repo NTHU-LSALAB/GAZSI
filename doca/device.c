@@ -61,7 +61,13 @@ doca_error_t init_doca_device(char *nic_pcie_addr, struct doca_dev **ddev, uint1
 {
 	doca_error_t result;
 	int ret;
-	char *eal_param[3] = {"", "-a", "00:00.0"};
+	char *eal_param[5] = {
+		"",
+		"-a",
+		"00:00.0",
+		"--file-prefix",
+		"gazsi",
+	};
 
 	if (nic_pcie_addr == NULL || ddev == NULL || dpdk_port_id == NULL)
 		return DOCA_ERROR_INVALID_VALUE;
@@ -75,7 +81,7 @@ doca_error_t init_doca_device(char *nic_pcie_addr, struct doca_dev **ddev, uint1
 		return result;
 	}
 
-	ret = rte_eal_init(3, eal_param);
+	ret = rte_eal_init(5, eal_param);
 	if (ret < 0) {
 		DOCA_LOG_ERR("DPDK init failed: %d", ret);
 		return DOCA_ERROR_DRIVER;

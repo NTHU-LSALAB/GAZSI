@@ -2,11 +2,8 @@
  * DOCA 3.3 Build Compatibility — GPUNetIO device side
  * SPDX-License-Identifier: BSD-3-Clause
  *
- * Build compatibility only: lets the RX and TX kernels compile against the
- * DOCA 3.3.x SDK while the code targets the DOCA 2.x GPUNetIO device API.
- *
- * Applied IDENTICALLY to the baseline tree and the modified tree, so it cannot
- * bias an A/B comparison between them.
+ * The RX and TX kernels target the DOCA 2.x GPUNetIO device API. This header
+ * lets them compile against DOCA 3.3.x and changes nothing in a 2.x build.
  *
  *   DOCA 2.x                                DOCA 3.3
  *   -------------------------------------   ---------------------------------
@@ -18,17 +15,13 @@
  *   txq_send_enqueue_strong                 txq_send_thread (WQE based)
  *   txq_commit_strong + txq_push            folded into txq_send_thread's submit
  *
- * Behavioural note: DOCA 2.x separated enqueue from the
- * doorbell, so N packets could be enqueued and rung once. In 3.3,
- * txq_send_thread reserves, prepares and submits in one call, so the doorbell
- * is rung per packet and commit/push become no-ops. That is a real difference
- * from the 2.x TX batching the paper measured, and it will shift ABSOLUTE
- * throughput numbers. It applies to both sides of the A/B equally, so relative
- * comparisons remain sound, but absolute figures from a DOCA 3.3 build are not
- * comparable with the DOCA 2.x measurements.
+ * DOCA 2.x separates enqueue from the doorbell, so several packets can share
+ * one doorbell. In 3.3, txq_send_thread reserves, prepares and submits in one
+ * call: the doorbell rings per packet and commit/push become no-ops. Absolute
+ * throughput can therefore differ between the two SDK versions.
  *
- * txq_send_warp is not used: it requires __CUDA_ARCH__ >= 800 and the
- * V100 is sm_70. The original enqueued from lane 0 only, so the per-thread
+ * txq_send_warp is not used: it requires __CUDA_ARCH__ >= 800, which
+ * sm_70 lacks. The original enqueued from lane 0 only, so the per-thread
  * variant is the faithful mapping anyway.
  */
 
@@ -143,6 +136,12 @@ __device__ static inline void gazsi_txq_noop(struct doca_gpu_eth_txq *txq) { (vo
 #define doca_gpu_dev_eth_txq_commit_strong(txq) gazsi_txq_noop(txq)
 #define doca_gpu_dev_eth_txq_push(txq) gazsi_txq_noop(txq)
 
+/*
+ * All lanes write the packet and lane 0 sends it. In 2.x the NIC sees it at the push, after
+ * a __syncwarp(); here it is sent by the enqueue, so the lanes have to meet before that.
+ */
+#define GAZSI_TX_PACKET_DONE() __syncwarp()
+
 #else
 
 /* DOCA 2.x exposes packet buffers rather than returning packet addresses. */
@@ -160,6 +159,8 @@ __device__ static inline uintptr_t gazsi_rxq_pkt_addr_2x(struct doca_gpu_eth_rxq
 }
 
 #define GAZSI_RXQ_PKT_ADDR(rxq, pkt_idx) gazsi_rxq_pkt_addr_2x((rxq), (pkt_idx))
+
+#define GAZSI_TX_PACKET_DONE()
 
 #endif /* DOCA_VERSION_MAJOR >= 3 */
 

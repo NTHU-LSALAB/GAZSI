@@ -63,6 +63,7 @@ struct rxq_tcp_queues {
 	/* Semaphore for GPU → CPU request notification */
 	struct doca_gpu_semaphore *sem_request_cpu;      /* CPU handle */
 	struct doca_gpu_semaphore_gpu *sem_request_gpu;  /* GPU handle */
+	bool sliced_polling; /* Host launch policy, set once before starting RX/TX. */
 };
 
 /* Tx buffer, used to send HTTP responses */
@@ -83,9 +84,9 @@ struct tx_buf {
 struct txq_http_queues {
 	struct doca_gpu *gpu_dev;			  /* GPUNetio handler associated to queues*/
 	struct doca_dev *ddev;				  /* DOCA device handler associated to queues */
-	struct doca_ctx *eth_txq_ctx[MAX_QUEUES];	  /* DOCA Ethernet send queue context */
-	struct doca_eth_txq *eth_txq_cpu[MAX_QUEUES];	  /* DOCA Ethernet send queue CPU handler */
-	struct doca_gpu_eth_txq *eth_txq_gpu[MAX_QUEUES]; /* DOCA Ethernet send queue GPU handler */
+	struct doca_ctx *eth_txq_ctx[TX_QUEUES];	  /* DOCA Ethernet send queue context */
+	struct doca_eth_txq *eth_txq_cpu[TX_QUEUES];	  /* DOCA Ethernet send queue CPU handler */
+	struct doca_gpu_eth_txq *eth_txq_gpu[TX_QUEUES]; /* DOCA Ethernet send queue GPU handler */
 
 	struct tx_buf buf_page_index;	  /* GPU memory buffer for HTTP index page */
 	struct tx_buf buf_page_contacts;  /* GPU memory buffer for HTTP contacts page */
@@ -322,6 +323,7 @@ doca_error_t kernel_receive_tcp(cudaStream_t stream,
 				bool http_server);
 
 doca_error_t set_packing_mode(int enable);
+doca_error_t set_dataplane_quiesce_mode(int enable);
 
 /*
  * Launch a CUDA kernel to act as HTTP server

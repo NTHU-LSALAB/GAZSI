@@ -2,29 +2,28 @@
  * GAZSI - Data-Plane Overhead Microbenchmark
  * SPDX-License-Identifier: BSD-3-Clause
  *
- * Measures the per-request work that the device-resident data plane removes,
- * comparing the two paths end to end from "request bytes have arrived" to
- * "response bytes are where the TX kernel reads them":
+ * Isolates the per-request work surrounding model execution, comparing the
+ * two paths from "request bytes have arrived" to "response bytes are where
+ * the TX kernel reads them":
  *
- *   HOST-STAGED (baseline)          DEVICE-RESIDENT (this branch)
+ *   HOST-STAGED (baseline)          GPU DATA PATH (this branch)
  *   ---------------------------     ------------------------------
- *   CPU tokenize -> pinned host     GPU tokenize kernel, in place
+ *   CPU tokenize -> pinned host     GPU tokenize kernel
  *   H2D copy ids + mask             (none)
  *   [TensorRT inference]            [TensorRT inference]
  *   D2H copy output tensor          (none)
- *   CPU snprintf JSON               GPU format kernel, in place
+ *   CPU snprintf JSON               GPU format kernel
  *   write into host-mapped slot     (none)
  *
- * SCOPE
- * -----
- * The TensorRT inference stage is EXCLUDED from both paths and is identical in
- * both, so it cancels. It is excluded because engines are not part of
- * the source tree and each one is tied to the TensorRT version that built it,
- * so this benchmark does not load one.
+ * MEASUREMENT SCOPE
+ * -----------------
+ * The TensorRT inference stage is EXCLUDED from both paths because it is common
+ * to both variants. This isolates the request preparation, host/device transfer,
+ * and response construction costs changed by the data-path design.
  *
- * This therefore measures data-plane overhead per request, NOT end-to-end
- * server throughput or latency. It is diagnostic evidence and is NOT a
- * substitute for the socket-level A/B, which needs a runnable server binary.
+ * This therefore measures the surrounding data-path cost per request, not
+ * end-to-end server throughput or latency. The complete service evaluation
+ * remains the primary measurement of GAZSI.
  *
  * Build and run:  make -f Makefile bench    (or see tests/Makefile)
  */
@@ -177,8 +176,8 @@ static void bench_host_staged(int batch, int iters, struct stats *st)
 	cudaFreeHost(h_slots);
 }
 
-/* ---------------- Path B: device-resident (this branch) ---------------- */
-static void bench_device_resident(int batch, int iters, struct stats *st)
+/* ---------------- Path B: GPU data path (this branch) ---------------- */
+static void bench_gpu_data_path(int batch, int iters, struct stats *st)
 {
 	struct inference_payload_plane *d_plane;
 	struct inference_ring_buffer *h_ring, *d_ring;
@@ -228,7 +227,7 @@ static void bench_device_resident(int batch, int iters, struct stats *st)
 	for (int it = 0; it < iters; it++) {
 		uint64_t t0 = now_ns();
 
-		/* 1. GPU tokenizes device-resident bytes into the engine inputs */
+		/* 1. GPU transforms request bytes into the engine inputs */
 		gazsi_launch_tokenize(d_plane, d_items, batch, d_ids, d_mask, d_tok, SEQ_LEN, s);
 
 		/* 2. [TensorRT inference would run here — excluded, identical both paths] */
@@ -269,8 +268,8 @@ int main(int argc, char **argv)
 	printf("GAZSI data-plane microbenchmark on %s (sm_%d%d)\n", prop.name, prop.major, prop.minor);
 	printf("seq_len=%d embed_dim=%d out_stride=%d iters=%d reps=%d\n",
 	       SEQ_LEN, EMBED_DIM, OUT_STRIDE, iters, reps);
-	printf("TensorRT inference EXCLUDED from both paths (identical, and no\n"
-	       "engine is loaded by this benchmark).\n"
+	printf("TensorRT inference EXCLUDED from both paths to isolate the surrounding\n"
+	       "request preparation, transfer, and response construction costs.\n"
 	       "Data-plane overhead only — NOT end-to-end server throughput.\n\n");
 
 	printf("%-8s %-16s %10s %10s %12s %14s\n",
@@ -282,7 +281,7 @@ int main(int argc, char **argv)
 		struct stats a[8], b[8];
 		for (int r = 0; r < reps; r++) {
 			bench_host_staged(batch, iters, &a[r]);
-			bench_device_resident(batch, iters, &b[r]);
+			bench_gpu_data_path(batch, iters, &b[r]);
 		}
 		/* median rep by mean */
 		double am[8], bm[8];
@@ -296,7 +295,7 @@ int main(int argc, char **argv)
 
 		printf("%-8d %-16s %10.2f %10.2f %12.2f %14zu\n", batch, "host-staged",
 		       am[mid], ap / reps, ac / reps, a[0].pcie_bytes_per_req);
-		printf("%-8d %-16s %10.2f %10.2f %12.2f %14zu\n", batch, "device-resident",
+		printf("%-8d %-16s %10.2f %10.2f %12.2f %14zu\n", batch, "gpu-data-path",
 		       bm[mid], bp / reps, bc / reps, b[0].pcie_bytes_per_req);
 		printf("%-8s %-16s %9.2fx %9.2fx %11.2fx %13.1fx\n", "", "ratio (host/dev)",
 		       am[mid] / bm[mid], (ap / reps) / (bp / reps), (ac / reps) / (bc / reps),
@@ -304,6 +303,7 @@ int main(int argc, char **argv)
 		printf("\n");
 	}
 
-	printf("Diagnostic evidence only. Not a substitute for the socket-level A/B.\n");
+	printf("This isolates one design effect; socket-level experiments measure the\n"
+	       "complete service.\n");
 	return 0;
 }

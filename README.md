@@ -1,164 +1,41 @@
-# GAZSI: GPU-Accelerated Native Zero-copy for Socket-Based Inference Serving Framework
+# GAZSI: A GPU-Accelerated Zero-Copy Socket Inference Framework
 
-A high-performance GPU-accelerated HTTP server and packet processing framework using NVIDIA DOCA SDK and GPUNetIO.
+GAZSI serves ordinary HTTP clients on one GPU. Request and response data stay in GPU memory from reception through input preparation, inference and transmission. The host coordinates batches and launches model execution. When the next batch is full, GAZSI can prepare it while the current one runs.
 
-## Overview
+- [Build and run the experiments](REPRODUCIBILITY.md)
+- [Host Baseline](baseline/README.md)
+- [Measurements and summary statistics](data/evaluation/README.md)
 
-GAZSI enables zero-copy processing of network packets directly on the GPU for minimal latency. The system implements:
+## Build
 
-- **GPU-Direct HTTP Server**: HTTP request/response handling entirely on GPU
-- **TensorRT Inference Integration**: ML inference via lock-free CPU-GPU ring buffer
-- **Dynamic Batching**: Automatic request batching for improved throughput
+Use a Linux C/C++ toolchain, CUDA, TensorRT development libraries, Meson, Ninja and the DOCA applications build framework with GPUNetIO, DPDK and GPU support. Configure the toolkit for the target GPU. The SDK build must detect both the CUDA runtime and the driver and generate code for the target GPU architecture. Configure package searches through the toolchain and the standard pkg-config search path.
 
-## Architecture
+For the GPU service, set DOCA_APPLICATIONS to the SDK applications source tree containing VERSION, common, meson.build and meson_options.txt. Set TENSORRT_ROOT to the TensorRT development prefix with the platform-specific include and lib subdirectories used by meson.build. Set OUT to an unused directory to build in a different location. The build script uses an isolated SDK project and leaves the installed SDK unchanged.
 
-The current implementation runs GPUNetIO networking and TensorRT inference on
-one physical GPU. They use separate CUDA streams on the same CUDA device; the
-design does not require MIG or another GPU-partitioning mechanism.
+For both host services set TRT_INCLUDE and TRT_LIB to the TensorRT header and library directories. Set CUDA_ROOT to the toolkit prefix. Make all required shared libraries available to the loader. The model engine, model weights, decode tables and third-party libraries are supplied separately.
 
-```text
-┌─────────────────────────────────────────────────────────────────────┐
-│                        Network Interface                            │
-│                     SmartNIC Rx/Tx Queues                           │
-└──────────────────────────────┬──────────────────────────────────────┘
-                               │ GPUNetIO direct DMA
-                               ▼
-┌─────────────────────────────────────────────────────────────────────┐
-│                             GPU Memory                              │
-│                                                                     │
-│  Networking Stream                         Inference Stream          │
-│  ┌─────────────┐  ┌─────────────┐         ┌─────────────┐          │
-│  │ TCP Receive │─►│ HTTP Parser │────────►│ GPU         │          │
-│  │ / Transmit  │  │             │         │ Tokenizer   │          │
-│  └──────┬──────┘  └──────┬──────┘         └──────┬──────┘          │
-│         │                │                       ▼                 │
-│         │     ┌──────────▼─────────────────────────────┐           │
-│         └────►│ Device-Resident Request/Response Ring  │◄────┐     │
-│               └────────────────────────────────────────┘     │     │
-│                                                ┌────────▼───┐ │     │
-│                                                │ TensorRT   │ │     │
-│                                                └────────┬───┘ │     │
-│                                                ┌────────▼─────┴──┐  │
-│                                                │ GPU Formatter   │  │
-│                                                └─────────────────┘  │
-└──────────────────────────────┬──────────────────────────────────────┘
-                               │ Compact control metadata only
-                               ▼
-                    ┌────────────────────────┐
-                    │ CPU Metadata Dispatcher│
-                    │ Batch Formation/Launch │
-                    └────────────────────────┘
-```
+~~~sh
+bash build-service.sh
+bash build-host.sh
+make -C tests policy
+make -C tests simulation
+~~~
 
-Request and response bytes remain in device memory throughout this path. A
-small host-mapped, pinned control structure contains only slot state and record
-descriptors. The CPU uses that metadata to form batches and invoke TensorRT,
-but it does not copy, tokenize, or format request and response data. The
-zero-copy mechanism therefore remains intact while the CPU performs the
-execution control required to launch GPU work.
+The policy tests run on a CPU. The simulation targets use CUDA headers and simulate device work on a CPU. They check batch formation, early preparation, request timing and response contents. These checks do not measure service performance.
 
-## Features
+Run the GPU pipeline, slot ownership, retransmission, stage timing and TCP header checks with `make -C tests device`. These checks also require a CUDA-capable GPU and DPDK headers.
 
-- **Zero-Copy Packet Processing**: Direct NIC-to-GPU data path
-- **Split-Plane Lock-Free Ring Buffer**: 256 metadata slots with device-only payload storage
-- **Semaphore Signaling**: Event-driven CPU-GPU synchronization
-- **Dynamic Batch Inference**: Up to 8 requests per batch
-- **HTTP/1.1 Support**: GET/POST request handling on GPU
+To compare batched and individual outputs, run `make -C tests outputtest ENGINE="$ENGINE"` with the BERT-base TensorRT engine. Set TENSORRT_ROOT as above and make the TensorRT shared libraries available to the loader.
 
-## Requirements
+## Using the service
 
-### Hardware
-- NVIDIA GPU with Compute Capability 7.0+
-- NVIDIA ConnectX-6 or newer SmartNIC
-- 8GB+ System Memory
+Supply local device identifiers and an engine file in the environment. For the dispatch and batching settings, see the [evaluation guide](REPRODUCIBILITY.md).
 
-### Software
-- Linux
-- NVIDIA DOCA SDK with GPUNetIO support
-- CUDA Toolkit
-- TensorRT
-- GCC
+~~~sh
+./build-service/build/gpu_packet_processing/GAZSI -g "$GPU_PCI" -n "$NIC_PCI" -q 2 -s -e "$ENGINE"
+~~~
 
-## Building
-
-The project builds as part of the DOCA SDK application framework:
-
-```bash
-# Create symlink in DOCA applications directory
-sudo ln -s /path/to/GAZSI \
-    /opt/mellanox/doca/applications/GAZSI
-
-# Build
-cd /opt/mellanox/doca/applications
-sudo meson build -Denable_GAZSI=true
-sudo ninja -C build
-```
-
-## Kernel TCP Baseline
-
-The host-mediated comparison used in the paper is published in
-[`baseline/baseline_trt.cpp`](baseline/baseline_trt.cpp). It uses the Linux
-kernel TCP stack and a nonblocking epoll server while retaining the following
-GPU-side optimizations:
-
-- pinned host input and output buffers;
-- asynchronous H2D and D2H copies;
-- a nonblocking CUDA stream;
-- TensorRT with batch size one; and
-- a captured batch-one CUDA Graph enabled with `-O` for the reported configuration.
-
-Request parsing, the workload-specific hash transformation, and response
-formatting remain on the CPU. See [`baseline/README.md`](baseline/README.md) for
-build and run commands. The VMA/XLIO experiment uses this same executable with
-the kernel-bypass library preloaded, so it remains a separate control rather
-than part of the kernel TCP configuration.
-
-`tests/ab_perf.sh` is a source-tree regression check. It no longer assumes an
-author-specific directory: pass the comparison checkout with `--base` or set
-`GAZSI_BASE_DIR`.
-
-The platform, workload, run-policy, and measurement details used by the paper
-are collected in [`REPRODUCIBILITY.md`](REPRODUCIBILITY.md).
-
-## Usage
-
-```bash
-# Basic usage
-sudo ./GAZSI -g <GPU_PCI> -n <NIC_PCI> -q <NUM_QUEUES>
-
-# With HTTP server
-sudo ./GAZSI -g <GPU_PCI> -n <NIC_PCI> -q 2 -s
-
-# Options:
-#   -g  GPU PCIe address
-#   -n  NIC PCIe address
-#   -q  Number of receive queues (1-4)
-#   -s  Enable HTTP server mode
-#   -e  Path to TensorRT engine file
-```
-
-## HTTP Endpoints
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/index.` | GET | Static index page |
-| `/inference?d=<text>` | GET | TensorRT inference endpoint |
-
-### Inference Example
-
-```bash
-# Send inference request
-curl "http://<SERVER_IP>/inference?d=hello%20world"
-
-# Response
-{
-  "input": "hello world",
-  "tokens": 3,
-  "embedding_sample": [0.123, -0.456, 0.789],
-  "inference_time_us": 1234,
-  "batch_size": 1
-}
-```
+The inference endpoint accepts GET requests with a query parameter named d, or POST requests containing plain text or a JSON prompt. Each request invokes the model once.
 
 ## License
 

@@ -15,7 +15,11 @@
 #include "common.h"
 #include "packets.h"
 #include "filters.cuh"
+#include "http_post.cuh"
+#include "request_parts.cuh"
+#include "in_progress.cuh"
 #include "ring_buffer.h"
+#include "stage_trace.h"
 
 DOCA_LOG_REGISTER(GPUNET::KernelReceiveTcp);
 
@@ -24,6 +28,39 @@ extern __device__ struct inference_payload_plane *g_payload_plane;
 extern __device__ struct doca_gpu_semaphore_gpu *g_sem_request_gpu;
 
 __device__ int g_enable_packing = 0;
+__device__ int g_quiesce_for_inference = 0;
+__device__ struct in_progress_set g_in_progress[IN_PROGRESS_SETS];
+__device__ uint32_t g_rx_drained[MAX_QUEUES];
+
+/* Backlog-at-resume estimate, used by the counting variants of cuda_kernel_receive_tcp only */
+__device__ struct gazsi_rx_backlog g_rx_backlog[GAZSI_STAGE_MAX_RXQ];
+__device__ struct gazsi_rx_backlog *g_rx_backlog_host = nullptr;
+static bool rx_backlog_enabled = false;
+
+/* One producer per queue. Preserve its stats cursor across finite launches. */
+__device__ static uint32_t slice_stats_idx[MAX_QUEUES];
+
+__device__ static struct request_parts g_request_parts[MAX_QUEUES][PARTS_SETS][PARTS_WAYS];
+static_assert(MAX_RX_NUM_PKTS_HTTP <= 64, "one bit per packet of a burst");
+
+/*
+ * With multiple persistent RX blocks, an idle queue must periodically return
+ * from receive_block so it can observe the global exit condition raised by a
+ * different queue.  A zero timeout busy-polls forever and starves inference on
+ * GPUs that cannot co-reside all RX blocks with TensorRT.
+ * Keep the original zero-timeout fast path when quiescing is disabled or only
+ * one RX queue is active.
+ */
+#define QUIESCE_RX_POLL_TIMEOUT_NS 100000
+
+/*
+ * A slice lasts this long on all queues, however many packets come: a queue that stopped
+ * after its first packets would leave the next ones to the slice after this one. A receive
+ * call returns when its time is over, not when a packet is there, so the time is short: it
+ * is what a packet waits. The slice looks once per call if a batch starts, and leaves early.
+ */
+#define SLICE_RX_NS 200000
+#define SLICE_RX_POLL_TIMEOUT_NS 5000
 
 static
 __device__ enum http_page_get get_http_page_type(const uint8_t *payload)
@@ -76,97 +113,51 @@ static __device__ int extract_url_param(const uint8_t *payload, uint32_t payload
 	if (param_start < 0)
 		return 0;
 
-	int len = 0;
-	int limit = payload_len < (uint32_t)(param_start + 511) ? payload_len : (param_start + 511);
-	for (int j = param_start; j < limit && (dst_offset + len) < dst_max; j++) {
+	int len = 0, j = param_start, end = (int)payload_len;
+	for (; j < end && len < PROMPT_USED_MAX && (dst_offset + len) < dst_max; j++) {
 		uint8_t c = payload[j];
 		if (c == ' ' || c == '&' || c == '\r' || c == '\n')
 			break;
 		if (c == '+') {
 			dst[dst_offset + len++] = ' ';
-		} else if (c == '%' && j + 2 < limit) {
-			uint8_t hi = payload[j+1], lo = payload[j+2];
-			uint8_t h = (hi >= '0' && hi <= '9') ? hi - '0' :
-			            (hi >= 'a' && hi <= 'f') ? hi - 'a' + 10 :
-			            (hi >= 'A' && hi <= 'F') ? hi - 'A' + 10 : 0;
-			uint8_t l = (lo >= '0' && lo <= '9') ? lo - '0' :
-			            (lo >= 'a' && lo <= 'f') ? lo - 'a' + 10 :
-			            (lo >= 'A' && lo <= 'F') ? lo - 'A' + 10 : 0;
+		} else if (c == '%') {
+			/* '0' stands for what the packet no longer holds */
+			uint8_t hi = j + 1 < end ? payload[j+1] : '0', lo = j + 2 < end ? payload[j+2] : '0';
+			int h = (hi >= '0' && hi <= '9') ? hi - '0' :
+			        (hi >= 'a' && hi <= 'f') ? hi - 'a' + 10 :
+			        (hi >= 'A' && hi <= 'F') ? hi - 'A' + 10 : -1;
+			int l = (lo >= '0' && lo <= '9') ? lo - '0' :
+			        (lo >= 'a' && lo <= 'f') ? lo - 'a' + 10 :
+			        (lo >= 'A' && lo <= 'F') ? lo - 'A' + 10 : -1;
+			if (h < 0 || l < 0) {
+				dst[dst_offset + len++] = '%'; /* not an escape: text */
+				continue;
+			}
+			if (j + 2 >= end) {
+				j = end;
+				break;
+			}
 			dst[dst_offset + len++] = (char)((h << 4) | l);
 			j += 2;
 		} else {
 			dst[dst_offset + len++] = (char)c;
 		}
 	}
+	/* The packet ends before the text does: leave out a UTF-8 character that is not all there */
+	if (j >= end) {
+		int have = 1;
+		while (have < 4 && have < len && (dst[dst_offset + len - have] & 0xC0) == 0x80)
+			have++;
+		uint8_t lead = len > 0 ? (uint8_t)dst[dst_offset + len - have] : 0;
+		if (have < (lead < 0xC0 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4))
+			len -= have;
+	}
 	dst[dst_offset + len] = '\0';
 	return len;
 }
 
-static __device__ struct gpu_conn_state* conn_table_lookup(struct inference_ring_buffer *ring,
-                                                           uint32_t conn_hash)
-{
-	uint32_t idx = conn_hash & (GPU_CONN_TABLE_SIZE - 1);
-	if (ring->conn_table[idx].active && ring->conn_table[idx].conn_hash == conn_hash)
-		return &ring->conn_table[idx];
-	return nullptr;
-}
-
-static __device__ void conn_table_update_recv(struct inference_ring_buffer *ring,
-                                               uint32_t conn_hash,
-                                               uint32_t pkt_seq, uint32_t pkt_len)
-{
-	struct gpu_conn_state *cs = conn_table_lookup(ring, conn_hash);
-	if (!cs) return;
-
-	uint32_t new_ack = pkt_seq + pkt_len;
-	uint32_t expected = cs->expected_seq;
-
-	if (pkt_seq == expected) {
-		cs->expected_seq = new_ack;
-		atomicMax((uint32_t *)&cs->recv_ack, new_ack);
-
-		if (cs->dup_ack_count >= 3) {
-			uint32_t half = cs->cwnd / 2;
-			if (half < 1460) half = 1460;
-			cs->cwnd = half;
-			cs->ssthresh = half;
-		} else if (cs->cwnd < cs->ssthresh) {
-			cs->cwnd += 1460;
-		} else {
-			cs->cwnd += 1460 * 1460 / cs->cwnd;
-		}
-		cs->dup_ack_count = 0;
-
-		for (int i = 0; i < (int)cs->reorder_count; i++) {
-			if (cs->reorder_seq[i] == new_ack) {
-				cs->expected_seq = cs->reorder_seq[i] + cs->reorder_len[i];
-				atomicMax((uint32_t *)&cs->recv_ack, cs->expected_seq);
-				cs->reorder_seq[i] = cs->reorder_seq[cs->reorder_count - 1];
-				cs->reorder_len[i] = cs->reorder_len[cs->reorder_count - 1];
-				cs->reorder_count--;
-				i--;
-			}
-		}
-	} else if (pkt_seq > expected) {
-		if (cs->reorder_count < 4) {
-			uint32_t rc = cs->reorder_count;
-			cs->reorder_seq[rc] = pkt_seq;
-			cs->reorder_len[rc] = pkt_len;
-			cs->reorder_count = rc + 1;
-		}
-		cs->dup_ack_count++;
-		if (cs->dup_ack_count == 3) {
-			uint32_t half = cs->cwnd / 2;
-			if (half < 1460) half = 1460;
-			cs->cwnd = half;
-			cs->ssthresh = half;
-		}
-	} else {
-		cs->dup_ack_count++;
-	}
-}
-
-static __device__ void store_routing_context(struct inference_ring_slot *slot,
+/* Returns what acknowledges the request, as it goes into the packet */
+static __device__ uint32_t store_routing_context(struct inference_ring_slot *slot,
                                               const struct eth_ip_tcp_hdr *hdr)
 {
 	((uint16_t *)slot->eth_src_addr_bytes)[0] = ((uint16_t *)hdr->l2_hdr.d_addr_bytes)[0];
@@ -185,142 +176,9 @@ static __device__ void store_routing_context(struct inference_ring_slot *slot,
 	uint32_t client_data_len = BYTE_SWAP16(hdr->l3_hdr.total_length)
 	                         - sizeof(struct ipv4_hdr) - ((hdr->l4_hdr.dt_off >> 4) * 4);
 	slot->tcp_sent_seq = hdr->l4_hdr.recv_ack;
-	slot->tcp_recv_ack = BYTE_SWAP32(BYTE_SWAP32(hdr->l4_hdr.sent_seq) + client_data_len);
-}
-
-static __device__ int extract_post_body(const uint8_t *payload, uint32_t payload_len,
-                                        char *dst, uint32_t dst_offset, uint32_t dst_max)
-{
-	int content_length = -1;
-	int header_end = -1;
-
-	for (int i = 0; i < (int)payload_len - 3 && i < 2048; i++) {
-		if (content_length < 0 &&
-		    (payload[i] == 'C' || payload[i] == 'c') &&
-		    i + 16 < (int)payload_len) {
-			bool match = true;
-			const char *cl = "ontent-length: ";
-			for (int k = 0; k < 15 && match; k++) {
-				char c = payload[i + 1 + k];
-				if (c >= 'A' && c <= 'Z') c += 32;
-				char e = cl[k];
-				if (e >= 'A' && e <= 'Z') e += 32;
-				if (c != e) match = false;
-			}
-			if (match) {
-				content_length = 0;
-				for (int j = i + 16; j < (int)payload_len && payload[j] >= '0' && payload[j] <= '9'; j++)
-					content_length = content_length * 10 + (payload[j] - '0');
-			}
-		}
-
-		if (payload[i] == '\r' && payload[i+1] == '\n' &&
-		    payload[i+2] == '\r' && payload[i+3] == '\n') {
-			header_end = i + 4;
-			break;
-		}
-	}
-
-	if (header_end < 0 || content_length <= 0)
-		return 0;
-
-	int avail = (int)payload_len - header_end;
-	int copy_len = content_length < avail ? content_length : avail;
-	if ((uint32_t)(dst_offset + copy_len) >= dst_max)
-		copy_len = dst_max - dst_offset - 1;
-	if (copy_len <= 0)
-		return 0;
-
-	for (int i = 0; i < copy_len; i++)
-		dst[dst_offset + i] = (char)payload[header_end + i];
-	dst[dst_offset + copy_len] = '\0';
-
-	return copy_len;
-}
-
-static __device__ bool is_chunked_encoding(const uint8_t *payload, uint32_t payload_len)
-{
-	for (int i = 0; i < (int)payload_len - 27 && i < 2048; i++) {
-		if ((payload[i] == 'T' || payload[i] == 't') &&
-		    (payload[i+1] == 'r' || payload[i+1] == 'R')) {
-			bool match = true;
-			const char *te = "ansfer-encoding: chunked";
-			for (int k = 0; k < 24 && match; k++) {
-				char c = payload[i + 2 + k];
-				if (c >= 'A' && c <= 'Z') c += 32;
-				char e = te[k];
-				if (e >= 'A' && e <= 'Z') e += 32;
-				if (c != e) match = false;
-			}
-			if (match) return true;
-		}
-	}
-	return false;
-}
-
-static __device__ int parse_hex(const uint8_t *buf, int len, int *consumed)
-{
-	int val = 0;
-	int i = 0;
-	while (i < len) {
-		uint8_t c = buf[i];
-		if (c >= '0' && c <= '9') val = val * 16 + (c - '0');
-		else if (c >= 'a' && c <= 'f') val = val * 16 + (c - 'a' + 10);
-		else if (c >= 'A' && c <= 'F') val = val * 16 + (c - 'A' + 10);
-		else break;
-		i++;
-	}
-	*consumed = i;
-	return val;
-}
-
-static __device__ int extract_chunked_body(const uint8_t *payload, uint32_t payload_len,
-                                            char *dst, uint32_t dst_offset, uint32_t dst_max)
-{
-	int header_end = -1;
-	for (int i = 0; i < (int)payload_len - 3 && i < 2048; i++) {
-		if (payload[i] == '\r' && payload[i+1] == '\n' &&
-		    payload[i+2] == '\r' && payload[i+3] == '\n') {
-			header_end = i + 4;
-			break;
-		}
-	}
-	if (header_end < 0) return 0;
-
-	int pos = header_end;
-	int total = 0;
-	int remaining = (int)payload_len;
-
-	while (pos < remaining) {
-		int hex_consumed = 0;
-		int chunk_size = parse_hex(payload + pos, remaining - pos, &hex_consumed);
-		if (hex_consumed == 0) break;
-		pos += hex_consumed;
-
-		if (pos + 1 < remaining && payload[pos] == '\r' && payload[pos+1] == '\n')
-			pos += 2;
-		else
-			break;
-
-		if (chunk_size == 0) break;
-
-		int copy_len = chunk_size;
-		if ((uint32_t)(dst_offset + total + copy_len) >= dst_max)
-			copy_len = dst_max - dst_offset - total - 1;
-		if (copy_len <= 0) break;
-
-		for (int i = 0; i < copy_len && pos + i < remaining; i++)
-			dst[dst_offset + total + i] = (char)payload[pos + i];
-		total += copy_len;
-		pos += chunk_size;
-
-		if (pos + 1 < remaining && payload[pos] == '\r' && payload[pos+1] == '\n')
-			pos += 2;
-	}
-
-	if (total > 0)
-		dst[dst_offset + total] = '\0';
-	return total;
+	uint32_t ack = BYTE_SWAP32(BYTE_SWAP32(hdr->l4_hdr.sent_seq) + client_data_len);
+	slot->tcp_recv_ack = ack;
+	return ack;
 }
 
 static __device__ void publish_slot(struct inference_ring_buffer *ring, int slot_idx)
@@ -331,9 +189,9 @@ static __device__ void publish_slot(struct inference_ring_buffer *ring, int slot
 	cuda::atomic_ref<uint32_t, cuda::thread_scope_system>
 		ready_ref(*(uint32_t*)&slot->ready);
 
-	pending_ref.fetch_add(1, cuda::memory_order_release);
-	ready_ref.store(UVM_STATUS_PARAM_READY, cuda::memory_order_release);
-	gpu_iq_push(&ring->request_queue, slot_idx);
+	pending_ref.fetch_add(1, cuda::memory_order_relaxed);
+	ready_ref.store(UVM_STATUS_PARAM_READY, cuda::memory_order_relaxed);
+	gpu_iq_push(&ring->request_queue, slot_idx); /* releases all of it */
 }
 
 static __device__ void release_slot(struct inference_ring_buffer *ring, int slot_idx)
@@ -341,10 +199,199 @@ static __device__ void release_slot(struct inference_ring_buffer *ring, int slot
 	struct inference_ring_slot *slot = &ring->slots[slot_idx];
 	cuda::atomic_ref<uint32_t, cuda::thread_scope_system>
 		ready_ref(*(uint32_t*)&slot->ready);
-	ready_ref.store(UVM_STATUS_FREE, cuda::memory_order_release);
-	gpu_iq_push(&ring->free_pool, slot_idx);
+	ready_ref.store(UVM_STATUS_FREE, cuda::memory_order_relaxed);
+	gpu_iq_push(&g_payload_plane->free_pool, slot_idx);
+#ifdef GAZSI_SLOT_STATS
+	atomicSub((unsigned int *)&ring->occupied_slots, 1U);
+#endif
 }
 
+/* Let the TX kernel answer without an inference */
+static __device__ void send_without_inference(int slot_idx, enum http_page_get type)
+{
+	struct inference_ring_slot *slot = &g_inference_ring_buf->slots[slot_idx];
+	cuda::atomic_ref<uint32_t, cuda::thread_scope_system>
+		ready_ref(*(uint32_t*)&slot->ready);
+
+	slot->http_page_type = (uint8_t)type;
+	ready_ref.store(UVM_STATUS_RESULT_READY, cuda::memory_order_relaxed);
+	gpu_iq_push(&g_inference_ring_buf->reject_queue, slot_idx);
+}
+
+/* admit_request() when there is no slot to publish */
+#define ADMIT_NO_SLOT    (-1)
+#define ADMIT_INCOMPLETE (-2)
+#define ADMIT_DONE       (-3) /* refused, a repeat, or nothing to infer */
+
+/*
+ * Put a GET or POST request in a slot. hdr is of its last packet. Returns the slot to
+ * publish, or one of the above: no slot is kept then, a refused POST has its own way out.
+ */
+static __device__ int admit_request(const struct eth_ip_tcp_hdr *hdr, const uint8_t *payload, uint32_t payload_len, bool post)
+{
+	uint64_t request_id = 0;
+	int slot_idx = gpu_alloc_ring_slot(g_inference_ring_buf, g_payload_plane, &request_id);
+	if (slot_idx < 0)
+		return ADMIT_NO_SLOT;
+
+	struct inference_ring_slot *slot = &g_inference_ring_buf->slots[slot_idx];
+	char *request = g_payload_plane->slots[slot_idx].request;
+	slot->t0_gpu_received = clock64();
+	uint32_t ack = store_routing_context(slot, hdr);
+	enum http_page_get type = post ? HTTP_GET_INFERENCE : get_http_page_type(payload);
+	slot->http_page_type = (uint8_t)type;
+	slot->len = 0;
+	slot->record_count = 0;
+	if (type != HTTP_GET_INFERENCE) { /* only a page, with or without parameters */
+		send_without_inference(slot_idx, type);
+		return ADMIT_DONE;
+	}
+
+	/* Request bytes land in device memory and stay there */
+	int plen = post ? parse_post((const char *)payload, payload_len, request)
+			: extract_url_param(payload, payload_len, request, 0, GAZSI_REQUEST_BYTES - 1);
+	if (plen > 0) {
+		const struct request_id id = {hdr->l3_hdr.src_addr, hdr->l3_hdr.dst_addr,
+					      hdr->l4_hdr.src_port, hdr->l4_hdr.dst_port, ack};
+		if (!request_begins(&id, blockIdx.x)) {
+			release_slot(g_inference_ring_buf, slot_idx);
+			return ADMIT_DONE;
+		}
+		slot->len = plen;
+		slot->record_count = 1;
+		slot->directory[0].offset = 0;
+		slot->directory[0].length = plen;
+		slot->directory[0].tcp_sent_seq = hdr->l4_hdr.recv_ack;
+		slot->directory[0].tcp_recv_ack = ack;
+		return slot_idx;
+	}
+	if (plen < 0 || !post) { /* a GET without text is refused like a POST without */
+		slot->len = post ? -plen : 400;
+		send_without_inference(slot_idx, HTTP_REJECTED);
+		return ADMIT_DONE;
+	}
+	release_slot(g_inference_ring_buf, slot_idx);
+	return ADMIT_INCOMPLETE;
+}
+
+/* Tell the client what has arrived. Without a free slot its next retransmission asks again */
+static __device__ void send_ack(const struct eth_ip_tcp_hdr *hdr, uint32_t ack)
+{
+	uint64_t request_id = 0;
+	int slot_idx = gpu_alloc_ring_slot(g_inference_ring_buf, g_payload_plane, &request_id);
+
+	if (slot_idx < 0)
+		return;
+	store_routing_context(&g_inference_ring_buf->slots[slot_idx], hdr);
+	g_inference_ring_buf->slots[slot_idx].tcp_recv_ack = BYTE_SWAP32(ack);
+	send_without_inference(slot_idx, HTTP_ACK_ONLY);
+}
+
+static __device__ uint64_t gpu_time_ns(void)
+{
+	uint64_t ns;
+
+	asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns)); /* the same for all kernels */
+	return ns;
+}
+
+/* What the CPU noted of a connection: its first sequence number, 0 if there is no note */
+static __device__ uint32_t conn_first_seq(uint32_t src_addr, uint32_t dst_addr, uint16_t src_port, uint16_t dst_port,
+					  bool *closed)
+{
+	uint64_t key = conn_open_key(src_addr, src_port, dst_port);
+	struct conn_open *note = conn_open_note(g_inference_ring_buf->conn_opens, key);
+	cuda::atomic_ref<uint64_t, cuda::thread_scope_system> key_ref(note->key), start_ref(note->start);
+	cuda::atomic_ref<uint32_t, cuda::thread_scope_system> closed_ref(note->closed);
+
+	*closed = false;
+	if (key_ref.load(cuda::memory_order_acquire) != key)
+		return 0;
+	uint64_t start = start_ref.load(cuda::memory_order_acquire);
+	bool over = closed_ref.load(cuda::memory_order_acquire) != 0;
+	if (key_ref.load(cuda::memory_order_acquire) != key || start >> 32 != dst_addr)
+		return 0; /* changed meanwhile */
+	*closed = over;
+	return (uint32_t)start;
+}
+
+/* Free the entries of a full set whose connection has ended */
+static __device__ bool drop_closed_parts(struct request_parts *set)
+{
+	bool dropped = false, closed;
+
+	for (int i = 0; i < PARTS_WAYS; i++) {
+		struct request_parts *e = &set[i];
+		uint32_t first = conn_first_seq(e->src_addr, e->dst_addr, e->src_port, e->dst_port, &closed);
+		if (closed || (first && e->first && e->first != first)) {
+			e->len = 0;
+			dropped = true;
+		}
+	}
+	return dropped;
+}
+
+/*
+ * Go through the packets of a burst that are not a request by themselves, one bit each in
+ * packets, in order of arrival. A thread takes the connections of its own set. Returns
+ * true when a request was published.
+ */
+static __device__ bool join_request_parts(struct doca_gpu_eth_rxq *rxq, uint64_t rx_buf_idx, uint64_t packets)
+{
+	struct request_parts *set = g_request_parts[blockIdx.x][threadIdx.x];
+	struct eth_ip_tcp_hdr *hdr, *last[PARTS_WAYS] = {};
+	uint8_t *payload;
+	uint64_t now = gpu_time_ns();
+	bool published = false;
+
+	for (; packets; packets &= packets - 1) {
+		raw_to_tcp(GAZSI_RXQ_PKT_ADDR(rxq, rx_buf_idx + __ffsll(packets) - 1), &hdr, &payload);
+		if (parts_set(hdr) != threadIdx.x)
+			continue;
+
+		int added, len = tcp_payload_len(hdr);
+		bool closed;
+		uint32_t first = conn_first_seq(hdr->l3_hdr.src_addr, hdr->l3_hdr.dst_addr,
+						hdr->l4_hdr.src_port, hdr->l4_hdr.dst_port, &closed);
+		struct request_parts *e = parts_add(set, hdr, (const char *)payload, len, first, now, &added);
+		if (!e && parts_is_start((const char *)payload, len) && drop_closed_parts(set))
+			e = parts_add(set, hdr, (const char *)payload, len, first, now, &added);
+		wipe_packet_32b(payload);
+		if (!e)
+			continue;
+		last[e - set] = hdr;
+		if (added == 0)
+			continue;
+		if (!parts_is_start(e->data, e->len)) {
+			e->len = 0;
+			continue;
+		}
+		if (!parts_ready(e))
+			continue;
+
+		int slot_idx = admit_request(hdr, (const uint8_t *)e->data, e->len, e->data[0] == 'P');
+		if (slot_idx == ADMIT_NO_SLOT) {
+			e->len -= added; /* not acknowledged, so it comes again */
+			continue;
+		}
+		e->len = 0;
+		if (slot_idx >= 0) {
+			publish_slot(g_inference_ring_buf, slot_idx);
+			published = true;
+		}
+	}
+	for (int i = 0; i < PARTS_WAYS; i++)
+		if (last[i] && set[i].len > 0 && parts_is_sure(&set[i]))
+			send_ack(last[i], set[i].start + set[i].len);
+	return published;
+}
+
+/*
+ * kBacklog adds the backlog estimate of a GAZSI_STAGE_TRACE run. It is a
+ * template so that the kernel launched otherwise is unchanged, instruction for
+ * instruction; keep kBacklog code inside `if constexpr`, state included.
+ */
+template <bool kBacklog, bool kSliced = false>
 __global__ void cuda_kernel_receive_tcp(uint32_t *exit_cond,
 					struct doca_gpu_eth_rxq *rxq0, struct doca_gpu_eth_rxq *rxq1, struct doca_gpu_eth_rxq *rxq2, struct doca_gpu_eth_rxq *rxq3,
 					int sem_num,
@@ -359,6 +406,8 @@ __global__ void cuda_kernel_receive_tcp(uint32_t *exit_cond,
 	__shared__ int pending_slots[64];
 	__shared__ uint32_t pending_hashes[64];
 	__shared__ int pending_count;
+	__shared__ int quiesce_requested;
+	__shared__ unsigned long long parts; /* packets of the burst that are not a whole request */
 
 	doca_error_t ret;
 	struct doca_gpu_eth_rxq *rxq = NULL;
@@ -376,7 +425,9 @@ __global__ void cuda_kernel_receive_tcp(uint32_t *exit_cond,
 	uint64_t timeout_ns;
 
 	max_pkts = MAX_RX_NUM_PKTS_HTTP;
-	timeout_ns = MAX_RX_TIMEOUT_NS_HTTP;
+	timeout_ns = kSliced ? SLICE_RX_POLL_TIMEOUT_NS
+		: (g_quiesce_for_inference && gridDim.x > 1) ? QUIESCE_RX_POLL_TIMEOUT_NS
+		: MAX_RX_TIMEOUT_NS_HTTP;
 
 	if (blockIdx.x == 0) {
 		rxq = rxq0;
@@ -395,6 +446,8 @@ __global__ void cuda_kernel_receive_tcp(uint32_t *exit_cond,
 	}
 
 	if (threadIdx.x == 0) {
+		if constexpr (kSliced)
+			sem_stats_idx = slice_stats_idx[blockIdx.x];
 		DOCA_GPUNETIO_VOLATILE(stats_sh.http) = 0;
 		DOCA_GPUNETIO_VOLATILE(stats_sh.http_head) = 0;
 		DOCA_GPUNETIO_VOLATILE(stats_sh.http_get) = 0;
@@ -405,9 +458,31 @@ __global__ void cuda_kernel_receive_tcp(uint32_t *exit_cond,
 		DOCA_GPUNETIO_VOLATILE(stats_sh.others) = 0;
 		pending_count = 0;
 	}
+	if constexpr (kBacklog) {
+		if (threadIdx.x == 0)
+			g_rx_backlog[blockIdx.x] = g_rx_backlog_host[blockIdx.x]; /* the host starts a new count with 0 */
+	}
 	__syncthreads();
 
-	while (DOCA_GPUNETIO_VOLATILE(*exit_cond) == 0) {
+	const uint64_t slice_end_ns = kSliced && threadIdx.x == 0 ? gpu_time_ns() + SLICE_RX_NS : 0;
+
+	for (unsigned int poll = 0; ; ++poll) {
+		if constexpr (kSliced) {
+			/* Thread 0 decides for all: they must enter receive_block together. */
+			if (__syncthreads_or(threadIdx.x == 0 &&
+					     (DOCA_GPUNETIO_VOLATILE(*exit_cond) ||
+					      (poll > 0 && (g_inference_ring_buf->rx_leave ||
+							    gpu_time_ns() >= slice_end_ns)))))
+				break;
+		} else if (DOCA_GPUNETIO_VOLATILE(*exit_cond) != 0) {
+			break;
+		}
+		if (threadIdx.x == 0) {
+			quiesce_requested = 0;
+			parts = 0;
+		}
+		__syncthreads();
+
 		stats_thread.http = 0;
 		stats_thread.http_head = 0;
 		stats_thread.http_get = 0;
@@ -432,8 +507,17 @@ __global__ void cuda_kernel_receive_tcp(uint32_t *exit_cond,
 			break;
 		}
 
-		if (rx_pkt_num == 0)
+		if constexpr (kBacklog) {
+			if (threadIdx.x == 0)
+				gazsi_rx_backlog_add(&g_rx_backlog[blockIdx.x], &g_rx_backlog_host[blockIdx.x],
+						     rx_pkt_num, max_pkts);
+		}
+
+		if (rx_pkt_num == 0) {
+			if (threadIdx.x == 0)
+				rx_queue_drained(blockIdx.x);
 			continue;
+		}
 
 		buf_idx = threadIdx.x;
 		while (buf_idx < rx_pkt_num) {
@@ -451,102 +535,36 @@ __global__ void cuda_kernel_receive_tcp(uint32_t *exit_cond,
 			raw_to_tcp(buf_addr, &hdr, &payload);
 
 			bool is_http_get = filter_is_http_get(payload);
-			if (is_http_get) {
+			bool is_http_post = !is_http_get && filter_is_http_post(payload);
+			bool is_part = false;
+			if (is_http_get || is_http_post) {
+				int slot_idx = ADMIT_DONE;
 				if (http_server && g_inference_ring_buf != nullptr && g_payload_plane != nullptr) {
-					uint16_t ip_total_len = BYTE_SWAP16(hdr->l3_hdr.total_length);
-					uint32_t tcp_hdr_len = (hdr->l4_hdr.dt_off >> 4) * 4;
-					uint32_t payload_len = ip_total_len - sizeof(struct ipv4_hdr) - tcp_hdr_len;
-					enum http_page_get page_type = get_http_page_type(payload);
-
-					{
-						uint32_t ch = conn_hash_from_hdr(hdr);
-						uint32_t client_data_len = BYTE_SWAP16(hdr->l3_hdr.total_length)
-						    - sizeof(struct ipv4_hdr) - ((hdr->l4_hdr.dt_off >> 4) * 4);
-						uint32_t pkt_seq = BYTE_SWAP32(hdr->l4_hdr.sent_seq);
-						conn_table_update_recv(g_inference_ring_buf, ch, pkt_seq, client_data_len);
-
-						uint64_t request_id = 0;
-						int slot_idx = gpu_alloc_ring_slot(g_inference_ring_buf, &request_id);
-						if (slot_idx >= 0) {
-							struct inference_ring_slot *slot = &g_inference_ring_buf->slots[slot_idx];
-							struct inference_payload_slot *pay = &g_payload_plane->slots[slot_idx];
-							slot->t0_gpu_received = clock64();
-							store_routing_context(slot, hdr);
-							slot->http_page_type = (uint8_t)page_type;
-							slot->len = 0;
-							slot->record_count = 0;
-
-							/* Request bytes land in device memory and stay there */
-							int plen = extract_url_param(payload, payload_len,
-							                             pay->request, 0, GAZSI_REQUEST_BYTES - 1);
-							if (plen > 0) {
-								slot->len = plen;
-								slot->record_count = 1;
-								slot->directory[0].offset = 0;
-								slot->directory[0].length = plen;
-								slot->directory[0].tcp_sent_seq = slot->tcp_sent_seq;
-								slot->directory[0].tcp_recv_ack = slot->tcp_recv_ack;
-
-								if (!g_enable_packing) {
-									publish_slot(g_inference_ring_buf, slot_idx);
-								} else {
-									uint32_t ch = conn_hash_from_hdr(hdr);
-									int pi = atomicAdd(&pending_count, 1);
-									if (pi < 64) {
-										pending_slots[pi] = slot_idx;
-										pending_hashes[pi] = ch;
-									} else {
-										publish_slot(g_inference_ring_buf, slot_idx);
-									}
-								}
-							} else {
-								release_slot(g_inference_ring_buf, slot_idx);
-							}
-						}
+					int payload_len = tcp_payload_len(hdr);
+					if (is_http_get && !parts_get_ends(payload, payload_len))
+						slot_idx = ADMIT_INCOMPLETE;
+					else
+						slot_idx = admit_request(hdr, payload, payload_len, is_http_post);
+					is_part = slot_idx == ADMIT_INCOMPLETE;
+				}
+				if (slot_idx >= 0) {
+					int pi = g_enable_packing ? atomicAdd(&pending_count, 1) : 64;
+					if (pi < 64) {
+						pending_slots[pi] = slot_idx;
+						pending_hashes[pi] = conn_hash_from_hdr(hdr);
+					} else {
+						publish_slot(g_inference_ring_buf, slot_idx);
+						if (g_quiesce_for_inference)
+							atomicExch(&quiesce_requested, 1);
 					}
 				}
-				stats_thread.http_get++;
+				if (is_http_get)
+					stats_thread.http_get++;
+				else
+					stats_thread.http_post++;
 			}
 			else if (filter_is_http_head(payload))
 				stats_thread.http_head++;
-			else if (filter_is_http_post(payload)) {
-				if (http_server && g_inference_ring_buf != nullptr && g_payload_plane != nullptr) {
-					uint16_t ip_total_len = BYTE_SWAP16(hdr->l3_hdr.total_length);
-					uint32_t tcp_hdr_len = (hdr->l4_hdr.dt_off >> 4) * 4;
-					uint32_t payload_len = ip_total_len - sizeof(struct ipv4_hdr) - tcp_hdr_len;
-
-					uint64_t request_id = 0;
-					int slot_idx = gpu_alloc_ring_slot(g_inference_ring_buf, &request_id);
-					if (slot_idx >= 0) {
-						struct inference_ring_slot *slot = &g_inference_ring_buf->slots[slot_idx];
-						struct inference_payload_slot *pay = &g_payload_plane->slots[slot_idx];
-						slot->t0_gpu_received = clock64();
-						store_routing_context(slot, hdr);
-						slot->http_page_type = (uint8_t)HTTP_GET_INFERENCE;
-						slot->len = 0;
-						slot->record_count = 0;
-
-						/* Body bytes land in device memory and stay there */
-						int blen = extract_post_body(payload, payload_len,
-						                             pay->request, 0, GAZSI_REQUEST_BYTES - 1);
-						if (blen == 0 && is_chunked_encoding(payload, payload_len))
-							blen = extract_chunked_body(payload, payload_len,
-							                            pay->request, 0, GAZSI_REQUEST_BYTES - 1);
-						if (blen > 0) {
-							slot->len = blen;
-							slot->record_count = 1;
-							slot->directory[0].offset = 0;
-							slot->directory[0].length = blen;
-							slot->directory[0].tcp_sent_seq = slot->tcp_sent_seq;
-							slot->directory[0].tcp_recv_ack = slot->tcp_recv_ack;
-							publish_slot(g_inference_ring_buf, slot_idx);
-						} else {
-							release_slot(g_inference_ring_buf, slot_idx);
-						}
-					}
-				}
-				stats_thread.http_post++;
-			}
 			else if (filter_is_http(payload))
 				stats_thread.http++;
 			else if(filter_is_tcp_fin(&(hdr->l4_hdr)))
@@ -559,8 +577,15 @@ __global__ void cuda_kernel_receive_tcp(uint32_t *exit_cond,
 			else
 				stats_thread.others++;
 
+			if (!is_http_get && !is_http_post)
+				is_part = http_server && g_inference_ring_buf != nullptr && g_payload_plane != nullptr &&
+					  tcp_payload_len(hdr) > 0;
+
 			/* TCP header may vary so a newer smaller packet may not overvwrite old longer packet */
-			wipe_packet_32b(payload);
+			if (is_part)
+				atomicOr(&parts, 1ULL << buf_idx); /* wiped once it is copied */
+			else
+				wipe_packet_32b(payload);
 			buf_idx += blockDim.x;
 		}
 
@@ -600,6 +625,8 @@ __global__ void cuda_kernel_receive_tcp(uint32_t *exit_cond,
 						j++;
 					}
 					publish_slot(g_inference_ring_buf, base);
+					if (g_quiesce_for_inference)
+						atomicExch(&quiesce_requested, 1);
 					i = j;
 				}
 				pending_count = 0;
@@ -633,28 +660,37 @@ __global__ void cuda_kernel_receive_tcp(uint32_t *exit_cond,
 		}
 		__syncthreads();
 
+		if (parts != 0 && threadIdx.x < PARTS_SETS && join_request_parts(rxq, rx_buf_idx, parts) &&
+		    g_quiesce_for_inference)
+			atomicExch(&quiesce_requested, 1);
+
+		__syncthreads(); /* every packet of the burst has been handled */
+		if (threadIdx.x == 0 && rx_pkt_num < max_pkts)
+			rx_queue_drained(blockIdx.x);
+
 		if (threadIdx.x == 0 && rx_pkt_num > 0) {
 			ret = doca_gpu_dev_semaphore_get_custom_info_addr(sem_stats, sem_stats_idx, (void **)&stats_global);
 			if (ret != DOCA_SUCCESS) {
 				printf("TCP Error %d doca_gpu_dev_semaphore_get_custom_info_addr block %d thread %d\n", ret, blockIdx.x, threadIdx.x);
-				DOCA_GPUNETIO_VOLATILE(*exit_cond) = 1;
-				break;
+				DOCA_GPUNETIO_VOLATILE(*exit_cond) = 1; /* all threads leave at the next poll */
+			} else {
+				DOCA_GPUNETIO_VOLATILE(stats_global->http) = DOCA_GPUNETIO_VOLATILE(stats_sh.http);
+				DOCA_GPUNETIO_VOLATILE(stats_global->http_head) = DOCA_GPUNETIO_VOLATILE(stats_sh.http_head);
+				DOCA_GPUNETIO_VOLATILE(stats_global->http_get) = DOCA_GPUNETIO_VOLATILE(stats_sh.http_get);
+				DOCA_GPUNETIO_VOLATILE(stats_global->http_post) = DOCA_GPUNETIO_VOLATILE(stats_sh.http_post);
+				DOCA_GPUNETIO_VOLATILE(stats_global->tcp_syn) = DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_syn);
+				DOCA_GPUNETIO_VOLATILE(stats_global->tcp_fin) = DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_fin);
+				DOCA_GPUNETIO_VOLATILE(stats_global->tcp_ack) = DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_ack);
+				DOCA_GPUNETIO_VOLATILE(stats_global->others) = DOCA_GPUNETIO_VOLATILE(stats_sh.others);
+				DOCA_GPUNETIO_VOLATILE(stats_global->total) = rx_pkt_num;
+
+				__threadfence_system();
+				doca_gpu_dev_semaphore_set_status(sem_stats, sem_stats_idx, DOCA_GPU_SEMAPHORE_STATUS_READY);
 			}
 
-			DOCA_GPUNETIO_VOLATILE(stats_global->http) = DOCA_GPUNETIO_VOLATILE(stats_sh.http);
-			DOCA_GPUNETIO_VOLATILE(stats_global->http_head) = DOCA_GPUNETIO_VOLATILE(stats_sh.http_head);
-			DOCA_GPUNETIO_VOLATILE(stats_global->http_get) = DOCA_GPUNETIO_VOLATILE(stats_sh.http_get);
-			DOCA_GPUNETIO_VOLATILE(stats_global->http_post) = DOCA_GPUNETIO_VOLATILE(stats_sh.http_post);
-			DOCA_GPUNETIO_VOLATILE(stats_global->tcp_syn) = DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_syn);
-			DOCA_GPUNETIO_VOLATILE(stats_global->tcp_fin) = DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_fin);
-			DOCA_GPUNETIO_VOLATILE(stats_global->tcp_ack) = DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_ack);
-			DOCA_GPUNETIO_VOLATILE(stats_global->others) = DOCA_GPUNETIO_VOLATILE(stats_sh.others);
-			DOCA_GPUNETIO_VOLATILE(stats_global->total) = rx_pkt_num;
-
-			doca_gpu_dev_semaphore_set_status(sem_stats, sem_stats_idx, DOCA_GPU_SEMAPHORE_STATUS_READY);
-			__threadfence_system();
-
 			sem_stats_idx = (sem_stats_idx + 1) % sem_num;
+			if constexpr (kSliced)
+				slice_stats_idx[blockIdx.x] = sem_stats_idx;
 
 			DOCA_GPUNETIO_VOLATILE(stats_sh.http) = 0;
 			DOCA_GPUNETIO_VOLATILE(stats_sh.http_head) = 0;
@@ -667,6 +703,14 @@ __global__ void cuda_kernel_receive_tcp(uint32_t *exit_cond,
 		}
 
 		__syncthreads();
+		if (g_quiesce_for_inference && quiesce_requested) {
+			if (threadIdx.x == 0) {
+				DOCA_GPUNETIO_VOLATILE(*exit_cond) = 1;
+				__threadfence_system();
+			}
+			__syncthreads();
+			break;
+		}
 	}
 }
 
@@ -688,8 +732,12 @@ doca_error_t kernel_receive_tcp(cudaStream_t stream, uint32_t *exit_cond, struct
 		return DOCA_ERROR_BAD_STATE;
 	}
 
+	auto rx_kernel = rx_backlog_enabled ? cuda_kernel_receive_tcp<true> : cuda_kernel_receive_tcp<false>;
+	if (tcp_queues->sliced_polling)
+		rx_kernel = rx_backlog_enabled ? cuda_kernel_receive_tcp<true, true> : cuda_kernel_receive_tcp<false, true>;
+
 	/* Assume MAX_QUEUES == 4 */
-	cuda_kernel_receive_tcp<<<tcp_queues->numq, CUDA_THREADS, 0, stream>>>(exit_cond,
+	rx_kernel<<<tcp_queues->numq, CUDA_THREADS, 0, stream>>>(exit_cond,
 										tcp_queues->eth_rxq_gpu[0], tcp_queues->eth_rxq_gpu[1], tcp_queues->eth_rxq_gpu[2], tcp_queues->eth_rxq_gpu[3],
 										tcp_queues->nums,
 										tcp_queues->sem_gpu[0], tcp_queues->sem_gpu[1], tcp_queues->sem_gpu[2], tcp_queues->sem_gpu[3],
@@ -713,6 +761,33 @@ doca_error_t set_packing_mode(int enable)
 		return DOCA_ERROR_DRIVER;
 	}
 	DOCA_LOG_INFO("Packing mode %s", enable ? "enabled" : "disabled");
+	return DOCA_SUCCESS;
+}
+
+int set_rx_backlog_estimate(struct gazsi_rx_backlog *host_mapped)
+{
+	struct gazsi_rx_backlog *dev;
+	cudaError_t err = cudaHostGetDevicePointer((void **)&dev, host_mapped, 0);
+
+	if (err == cudaSuccess)
+		err = cudaMemcpyToSymbol(g_rx_backlog_host, &dev, sizeof(dev));
+	if (err != cudaSuccess) {
+		DOCA_LOG_ERR("Failed to enable the RX backlog estimate: %s", cudaGetErrorString(err));
+		return -1;
+	}
+	rx_backlog_enabled = true;
+	DOCA_LOG_INFO("RX backlog-at-resume estimate enabled (explanatory run only)");
+	return 0;
+}
+
+doca_error_t set_dataplane_quiesce_mode(int enable)
+{
+	cudaError_t err = cudaMemcpyToSymbol(g_quiesce_for_inference, &enable, sizeof(int));
+	if (err != cudaSuccess) {
+		DOCA_LOG_ERR("Failed to set dataplane quiesce mode: %s", cudaGetErrorString(err));
+		return DOCA_ERROR_DRIVER;
+	}
+	DOCA_LOG_INFO("Dataplane quiesce mode %s", enable ? "enabled" : "disabled");
 	return DOCA_SUCCESS;
 }
 

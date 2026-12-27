@@ -2,11 +2,8 @@
  * DOCA 3.3 Build Compatibility — host side
  * SPDX-License-Identifier: BSD-3-Clause
  *
- * Build compatibility only: lets the application compile against the DOCA 3.3.x
- * SDK while the code targets the DOCA 2.x API.
- *
- * This header is applied IDENTICALLY to the baseline tree and the modified
- * tree, so it cannot bias an A/B comparison between them.
+ * The code targets the DOCA 2.x API. This header lets it compile against
+ * DOCA 3.3.x and changes nothing in a 2.x build.
  *
  * Renames and signature changes covered here:
  *
