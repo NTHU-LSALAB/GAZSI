@@ -51,6 +51,8 @@ four threads at higher concurrency, with a five-second request timeout. The
 
 The primary concurrency sweep and cross-model comparison use five independent
 runs per condition and report the arithmetic mean and sample standard deviation.
+The dispatch study in the original Figure 9 also uses five independent runs per
+condition. Its per-batch traces come from one separate run per condition.
 The separate Triton reference measurements also use five runs. The shared-GPU
 model-kernel comparison uses three profile comparisons. Other results use one
 recorded run or trace, as identified in the manuscript. Samples within one trace
@@ -62,6 +64,43 @@ are taken from `wrk`; the separate Triton measurements use its client tools.
 GAZSI and Baseline burst results report the median of the first five samples in
 each phase of their recorded traces. Triton burst results report the mean and
 sample standard deviation of phase medians from five runs.
+
+## Dispatch policies in the original Figure 9
+
+Environment variables select the dispatch policy when the server starts.
+
+| Condition | Environment |
+| --- | --- |
+| Adaptive | `GAZSI_FIXED_BATCH` unset or `0` |
+| Fixed-1 | `GAZSI_FIXED_BATCH=1` |
+| Fixed-4 | `GAZSI_FIXED_BATCH=4 GAZSI_FIXED_MAX_WAIT_US=2000` |
+| Fixed-8 | `GAZSI_FIXED_BATCH=8 GAZSI_FIXED_MAX_WAIT_US=2000` |
+
+Leave `GAZSI_GREEDY` and `GAZSI_ENABLE_PACKING` unset in all four conditions.
+
+A fixed target limits the first collection of ready requests and every later
+one. Fixed-1 therefore dispatches one request per batch and adds no wait. For
+Fixed-4 and Fixed-8, the wait begins after the first collection returns at least
+one request. The 2,000 µs budget covers the whole batch and does not restart when
+more requests arrive. The server checks for new requests every 100 µs until the
+target or the deadline is reached. The budget is not a hard real-time limit,
+because scheduling delays and the final check can extend a wait slightly. A
+budget of `0` dispatches without waiting.
+
+A separate test ran Fixed-4 and Fixed-8 with `GAZSI_FIXED_MAX_WAIT_US` unset. Each
+batch then waits for up to 1,000 sleeps of 100 µs. This is nominally 100 ms, and
+sleep and polling overhead can make the elapsed wait longer. Figure 9 does not
+include these results.
+
+Setting `GAZSI_BATCH_TRACE` to any value logs the size and wait of every batch.
+Leave it unset when measuring throughput or response time. A packed slot holds up
+to four requests and is never split, so the server rejects `GAZSI_ENABLE_PACKING`
+with a fixed target from 1 to 3.
+
+The original Figure 9 was measured with four receive queues and an executable
+whose SHA-256 begins with `3f0f094f43eb`. That executable also paused packet
+processing during inference. The controls above reproduce the fixed-target
+dispatch settings. The packet-processing pause is specific to the measured build.
 
 ## Measurement data
 

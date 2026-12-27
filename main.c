@@ -75,12 +75,18 @@ static inline uint64_t get_timestamp_ns(void) {
  *
  * Collect multiple PARAM_READY slots and process in one batch inference.
  *
- * Parameters:
- * - BATCH_MAX_SIZE: Maximum batch size supported by TensorRT engine (dynamic batch 1~8)
- * - BATCH_COLLECT_WINDOW_US: Time window to collect concurrent requests
+ * BATCH_MAX_SIZE is the largest batch the TensorRT engine accepts (dynamic 1~8).
+ * Dispatch is adaptive unless GAZSI_FIXED_BATCH sets a fixed target or
+ * GAZSI_GREEDY takes whatever is ready without waiting.
  */
 #define BATCH_MAX_SIZE 8               /* Max concurrent batch size */
 static int g_fixed_batch = 0;          /* 0=EWMA adaptive (default), >0=fixed batch */
+static int g_fixed_max_wait_us = -1;   /* Fixed-batch wait budget, <0=FIXED_SLEEP_ROUNDS sleeps */
+static int g_batch_trace = 0;          /* Log the size and wait of every batch */
+
+#define FIXED_POLL_US          100     /* Interval between refills of a fixed batch */
+#define FIXED_SLEEP_ROUNDS     1000    /* Refill limit when no wait budget is set */
+#define FIXED_WAIT_LIMIT_US    10000000 /* Largest accepted wait budget (10 s) */
 
 #define EWMA_ALPHA             0.1
 #define ADAPTIVE_MAX_WAIT_US   2000
@@ -225,6 +231,63 @@ static int collect_ready_slots(struct inference_ring_buffer *ring,
 }
 
 /*
+ * Fixed-target dispatch.
+ *
+ * The target caps the first collection as well as every refill, so a backlog
+ * cannot push a batch past it. Waiting starts only after the first collection
+ * has returned something, and a batch that is already full never waits.
+ *
+ *   max_wait_us >= 0: one monotonic deadline for the whole batch. Arrivals do
+ *                     not extend it, and 0 dispatches at once.
+ *   max_wait_us <  0: up to FIXED_SLEEP_ROUNDS sleeps of FIXED_POLL_US.
+ *
+ * target must be within 1..BATCH_MAX_SIZE and items must have room for it.
+ * *wait_rounds receives the number of refills attempted. wait_start_ns may be
+ * NULL; otherwise it receives the time the first collection ended.
+ *
+ * Returns records collected, or 0 if nothing was ready.
+ */
+static int collect_fixed_batch(struct inference_ring_buffer *ring,
+                               struct gazsi_batch_item *items,
+                               int target, int max_wait_us,
+                               int *wait_rounds, uint64_t *wait_start_ns) {
+	int count = collect_ready_slots(ring, items, target);
+
+	*wait_rounds = 0;
+	if (count == 0)
+		return 0;
+
+	if (wait_start_ns != NULL)
+		*wait_start_ns = get_timestamp_ns();
+
+	uint64_t deadline_ns = (max_wait_us > 0)
+		? get_timestamp_ns() + (uint64_t)max_wait_us * 1000ULL
+		: 0;
+
+	while (count < target) {
+		if (max_wait_us < 0) {
+			if (*wait_rounds >= FIXED_SLEEP_ROUNDS)
+				break;
+			usleep(FIXED_POLL_US);
+		} else {
+			uint64_t now_ns = get_timestamp_ns();
+			if (now_ns >= deadline_ns)
+				break;
+			uint64_t poll_ns = now_ns + FIXED_POLL_US * 1000ULL;
+			if (poll_ns > deadline_ns)
+				poll_ns = deadline_ns;
+			while (get_timestamp_ns() < poll_ns)
+				__asm__ __volatile__("pause" ::: "memory");
+		}
+
+		count += collect_ready_slots(ring, &items[count], target - count);
+		(*wait_rounds)++;
+	}
+
+	return count;
+}
+
+/*
  * Inference-Driven Adaptive Batching
  *
  * Core insight: each inference round acts as a free traffic probe.
@@ -294,7 +357,22 @@ void* simple_inference_reader(void* arg) {
 			continue;
 		}
 
-		int batch_size = collect_ready_slots(g_inference_ring_buf, h_items, BATCH_MAX_SIZE);
+		int batch_size;
+		uint64_t wait_start_ns = 0;
+
+		if (g_fixed_batch > 0) {
+			int wait_rounds;
+			batch_size = collect_fixed_batch(g_inference_ring_buf, h_items,
+			                                 g_fixed_batch, g_fixed_max_wait_us,
+			                                 &wait_rounds,
+			                                 g_batch_trace ? &wait_start_ns : NULL);
+			if (wait_rounds > 0)
+				stat_waits++;
+		} else {
+			batch_size = collect_ready_slots(g_inference_ring_buf, h_items, BATCH_MAX_SIZE);
+			if (g_batch_trace)
+				wait_start_ns = get_timestamp_ns();
+		}
 
 		if (batch_size == 0) {
 			for (int spin = 0; spin < 2000; spin++) {
@@ -306,19 +384,7 @@ void* simple_inference_reader(void* arg) {
 			continue;
 		}
 
-		if (g_fixed_batch > 0) {
-			/* Fixed batch mode: wait until we have exactly g_fixed_batch requests */
-			int target = (g_fixed_batch > BATCH_MAX_SIZE) ? BATCH_MAX_SIZE : g_fixed_batch;
-			int wait_rounds = 0;
-			while (batch_size < target && wait_rounds < 1000) {
-				usleep(100);
-				int more = collect_ready_slots(g_inference_ring_buf,
-				                               &h_items[batch_size],
-				                               target - batch_size);
-				if (more > 0) batch_size += more;
-				wait_rounds++;
-			}
-		} else {
+		if (g_fixed_batch == 0) {
 			/* Adaptive dispatch: wait for more only if marginal saving > wait cost */
 			if (cal_count >= ADAPTIVE_COLD_ROUNDS
 			    && lambda_now > 0
@@ -345,6 +411,16 @@ void* simple_inference_reader(void* arg) {
 					save_us = c0_est / ((double)batch_size * (batch_size + 1));
 				}
 			}
+		}
+
+		if (g_batch_trace) {
+			uint64_t wait_us = (get_timestamp_ns() - wait_start_ns) / 1000ULL;
+			uint32_t pending_now = __atomic_load_n(
+				&g_inference_ring_buf->pending_count, __ATOMIC_ACQUIRE);
+			DOCA_LOG_INFO("[BATCH_TRACE] policy=%s target=%d batch=%d wait_us=%lu pending=%u",
+			              g_fixed_batch > 0 ? "fixed" : "adaptive",
+			              g_fixed_batch > 0 ? g_fixed_batch : BATCH_MAX_SIZE,
+			              batch_size, (unsigned long)wait_us, pending_now);
 		}
 
 		if ((stat_batches & 0x1FF) == 0)
@@ -719,6 +795,22 @@ static void stats_core(void *args)
 	}
 }
 
+/* Parse a decimal environment value in 0..max. Returns 0, or -1 after logging why. */
+static int parse_env_int(const char *name, const char *text, int max, int *value)
+{
+	char *end = NULL;
+	long parsed = strtol(text, &end, 10);
+
+	/* Overflow saturates to LONG_MIN/LONG_MAX, which the range check rejects */
+	if (end == text || *end != '\0' || parsed < 0 || parsed > max) {
+		DOCA_LOG_ERR("Invalid %s='%s' (expected 0..%d)", name, text, max);
+		return -1;
+	}
+
+	*value = (int)parsed;
+	return 0;
+}
+
 /*
  * Signal handler to quit application gracefully
  *
@@ -801,13 +893,35 @@ int main(int argc, char **argv)
 	}
 
 	if (getenv("GAZSI_GREEDY")) {
-		g_fixed_batch = 1;
+		/* Take whatever is ready, up to a full batch, and never wait */
+		g_fixed_batch = BATCH_MAX_SIZE;
+		g_fixed_max_wait_us = 0;
 		DOCA_LOG_INFO("Greedy dispatch (no EWMA wait)");
 	}
+	const char *fixed_wait_env = getenv("GAZSI_FIXED_MAX_WAIT_US");
+	int fixed_wait_us = -1;
+	if (fixed_wait_env &&
+	    parse_env_int("GAZSI_FIXED_MAX_WAIT_US", fixed_wait_env,
+	                  FIXED_WAIT_LIMIT_US, &fixed_wait_us) != 0)
+		return EXIT_FAILURE;
 	const char *fb_env = getenv("GAZSI_FIXED_BATCH");
 	if (fb_env) {
-		g_fixed_batch = atoi(fb_env);
-		DOCA_LOG_INFO("Fixed batch mode: batch=%d", g_fixed_batch);
+		if (parse_env_int("GAZSI_FIXED_BATCH", fb_env, BATCH_MAX_SIZE, &g_fixed_batch) != 0)
+			return EXIT_FAILURE;
+		g_fixed_max_wait_us = fixed_wait_us;
+	}
+	if (g_fixed_batch == 0)
+		DOCA_LOG_INFO("Dispatch policy: adaptive (per-step maximum wait %d us)",
+		              ADAPTIVE_MAX_WAIT_US);
+	else if (g_fixed_max_wait_us < 0)
+		DOCA_LOG_INFO("Dispatch policy: fixed-%d (original %d x %d us wait)",
+		              g_fixed_batch, FIXED_SLEEP_ROUNDS, FIXED_POLL_US);
+	else
+		DOCA_LOG_INFO("Dispatch policy: fixed-%d (total maximum wait %d us)",
+		              g_fixed_batch, g_fixed_max_wait_us);
+	if (getenv("GAZSI_BATCH_TRACE")) {
+		g_batch_trace = 1;
+		DOCA_LOG_INFO("Per-batch trace enabled");
 	}
 	if (getenv("GAZSI_USE_SCAN")) {
 		g_use_scan = 1;
@@ -816,6 +930,15 @@ int main(int argc, char **argv)
 	int packing_enabled = getenv("GAZSI_ENABLE_PACKING") != NULL;
 	if (packing_enabled)
 		DOCA_LOG_INFO("Multi-record packing enabled");
+	/*
+	 * A packed slot joins a batch whole. A smaller target could never take a
+	 * full slot, which would be requeued forever.
+	 */
+	if (packing_enabled && g_fixed_batch > 0 && g_fixed_batch < MAX_RECORDS_PER_SLOT) {
+		DOCA_LOG_ERR("GAZSI_ENABLE_PACKING needs GAZSI_FIXED_BATCH=0 or at least %d",
+		             MAX_RECORDS_PER_SLOT);
+		return EXIT_FAILURE;
+	}
 
 	g_cuda_id = cuda_id;
 	cudaFree(0);
