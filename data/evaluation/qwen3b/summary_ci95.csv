@@ -20,6 +20,13 @@ qwen3b,baseline,Qwen2.5-3B,concurrency=2;policy=max8,run_p90_ms,ms,3,48.48,0.036
 qwen3b,baseline,Qwen2.5-3B,concurrency=2;policy=max8,run_p99_ms,ms,3,48.61,0.0360555127546396,48.5204331410508,48.6995668589492
 qwen3b,baseline,Qwen2.5-3B,concurrency=2;policy=max8,server_cpu_pct,percent,3,99.8333333333333,0.152752523165194,99.4538750299784,100.212791636688
 qwen3b,baseline,Qwen2.5-3B,concurrency=2;policy=max8,throughput,requests/s,3,41.3366666666667,0.0321455025366449,41.2568128115532,41.4165205217801
+qwen3b,baseline,Qwen2.5-3B,concurrency=32;policy=max8,avg_batch,requests,3,8,0,8,8
+qwen3b,baseline,Qwen2.5-3B,concurrency=32;policy=max8,mean_ms,ms,3,563,1.72188849813221,558.722591846414,567.277408153586
+qwen3b,baseline,Qwen2.5-3B,concurrency=32;policy=max8,run_p50_ms,ms,3,555.756666666667,0.0550757054728109,555.619851029702,555.893482303631
+qwen3b,baseline,Qwen2.5-3B,concurrency=32;policy=max8,run_p90_ms,ms,3,556.01,0.0264575131106218,555.944275893924,556.075724106076
+qwen3b,baseline,Qwen2.5-3B,concurrency=32;policy=max8,run_p99_ms,ms,3,815.113333333333,45.8688612604819,701.168765282539,929.057901384128
+qwen3b,baseline,Qwen2.5-3B,concurrency=32;policy=max8,server_cpu_pct,percent,3,100.033333333333,0.0577350269189593,99.8899115756768,100.17675509099
+qwen3b,baseline,Qwen2.5-3B,concurrency=32;policy=max8,throughput,requests/s,3,55.7433333333333,0.305995642670502,54.9831980177537,56.503468648913
 qwen3b,baseline,Qwen2.5-3B,concurrency=4;policy=max8,avg_batch,requests,3,1.995,0.00173205080756894,1.9906973472703,1.9993026527297
 qwen3b,baseline,Qwen2.5-3B,concurrency=4;policy=max8,mean_ms,ms,3,83.8133333333333,0.0230940107675886,83.7559646302707,83.870702036396
 qwen3b,baseline,Qwen2.5-3B,concurrency=4;policy=max8,run_p50_ms,ms,3,83.8933333333333,0.0230940107675886,83.8359646302707,83.950702036396
@@ -76,6 +83,13 @@ qwen3b,gazsi,Qwen2.5-3B,concurrency=2;policy=max8;build=C,run_p90_ms,ms,3,48.403
 qwen3b,gazsi,Qwen2.5-3B,concurrency=2;policy=max8;build=C,run_p99_ms,ms,3,48.5366666666667,0.0208166599946612,48.4849552165419,48.5883781167915
 qwen3b,gazsi,Qwen2.5-3B,concurrency=2;policy=max8;build=C,server_cpu_pct,percent,3,35.5333333333333,0.450924975282289,34.4131735970784,36.6534930695883
 qwen3b,gazsi,Qwen2.5-3B,concurrency=2;policy=max8;build=C,throughput,requests/s,3,41.3766666666667,0.0472581562625247,41.2592708985086,41.4940624348247
+qwen3b,gazsi,Qwen2.5-3B,concurrency=32;policy=adaptive;build=C,avg_batch,requests,3,8,0,8,8
+qwen3b,gazsi,Qwen2.5-3B,concurrency=32;policy=adaptive;build=C,mean_ms,ms,3,560.516666666667,0.704651213958595,558.766216012463,562.26711732087
+qwen3b,gazsi,Qwen2.5-3B,concurrency=32;policy=adaptive;build=C,run_p50_ms,ms,3,555.296666666667,0.011547005383782,555.267982315135,555.325351018198
+qwen3b,gazsi,Qwen2.5-3B,concurrency=32;policy=adaptive;build=C,run_p90_ms,ms,3,555.483333333333,0.00577350269189101,555.468991157568,555.497675509099
+qwen3b,gazsi,Qwen2.5-3B,concurrency=32;policy=adaptive;build=C,run_p99_ms,ms,3,762.103333333333,18.5026115273854,716.140298272859,808.066368393808
+qwen3b,gazsi,Qwen2.5-3B,concurrency=32;policy=adaptive;build=C,server_cpu_pct,percent,3,32.0666666666667,0.152752523165197,31.6872083633117,32.4461249700216
+qwen3b,gazsi,Qwen2.5-3B,concurrency=32;policy=adaptive;build=C,throughput,requests/s,3,55.9266666666667,0.0152752523165203,55.8887208363312,55.9646124970022
 qwen3b,gazsi,Qwen2.5-3B,concurrency=4;policy=adaptive;build=C,avg_batch,requests,3,3.99833333333333,0.00288675134594807,3.99116224545051,4.00550442121616
 qwen3b,gazsi,Qwen2.5-3B,concurrency=4;policy=adaptive;build=C,mean_ms,ms,3,75.12,0.0346410161513789,75.0339469454061,75.2060530545939
 qwen3b,gazsi,Qwen2.5-3B,concurrency=4;policy=adaptive;build=C,run_p50_ms,ms,3,75.09,0.00999999999999801,75.0651586228828,75.1148413771172

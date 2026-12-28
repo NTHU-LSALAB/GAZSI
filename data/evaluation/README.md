@@ -22,7 +22,7 @@ The study folders below contain the updated GAZSI measurements. Each folder incl
 | [burst](burst/) | Response times under two burst loads | [CSV](burst/run_measurements.csv) | [CSV](burst/summary_ci95.csv) |
 | [post](post/) | HTTP GET and JSON POST | [CSV](post/run_measurements.csv) | [CSV](post/summary_ci95.csv) |
 
-The tables contain 5,082 numeric observations and 1,812 metric summaries. A run usually contributes several metrics. The count of observations is therefore larger than the number of runs.
+The tables contain 5,208 numeric observations and 1,854 metric summaries. A run usually contributes several metrics. The count of observations is therefore larger than the number of runs.
 
 ### Comparing response times
 
@@ -30,6 +30,8 @@ Use `mean_ms` for both services at the same model and concurrency. Compute the p
 
 - **BERT-base with host pipelining.** In [main](main/), select `series=pipeline` for both services. Compare GAZSI with `policy=adaptive` against the host with `policy=max8-pipe2`. This gives reductions of 35.1%, 31.2% and 15.9% at 2, 4 and 8 concurrent requests. Keep these measurements separate from the main sweep, which has no series field.
 - **Decoder models.** In [models](models/) and [qwen3b](qwen3b/), compare GAZSI with `policy=adaptive` against the host with `policy=max8`. Each request predicts one token. The host immediately submits up to eight ready requests. Triton uses its own tensor interface and serves as a separate reference.
+- **Qwen2.5 at 32 concurrent requests.** For both models, GAZSI ignores retransmissions of requests still in progress. The extra Qwen2.5-1.5B runs at 16 concurrent requests marked `series=consistency` repeat the comparison with this check enabled. For both services, mean response time and throughput differed by less than 0.1% from the original measurements at 16. Use the rows without a series field for Figure 14. We excluded a preliminary Qwen2.5-1.5B run at 32 because retransmissions led to repeated inference.
+- **Single-request batches.** We repeated the Qwen2.5-1.5B control with GAZSI restricted to one request per batch at concurrency 16. The previous three runs included repeated inference after TCP retransmission. The corrected runs replace those observations and are separate from the adaptive dispatch results in the model comparison.
 - **Consistency checks.** The [additional BERT-base runs](builds/) check the consistency of the measurements. The primary results use the [main series](main/).
 
 ## Interpreting the tables

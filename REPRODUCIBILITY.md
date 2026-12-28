@@ -48,7 +48,7 @@ For decoder models each request carries token identifiers and makes one next-tok
 | Qwen2.5-1.5B | ids:785,3974,13876,38835,34208,916,279,15678 | 5562 |
 | Qwen2.5-3B | ids:785,3974,13876,38835,34208,916,279,15678 | 5562 |
 
-Check responses before timing. For steady load, use one outstanding request per connection, up to four client threads, five seconds of warm-up, a fifteen-second measurement and a five-second timeout. Use 1, 2, 4, 8 and 16 connections, plus 32 for BERT-base. Restart the service for each run. Compare the two immediate-dispatch paths to control batching, then compare the complete service with the same host configuration. Use the matched pipeline runs for the pipelined-host comparison. Section 4 and Appendix A give the platform, repeat counts and additional workload schedules.
+Check responses before timing. For steady load, use one outstanding request per connection, up to four client threads, five seconds of warm-up, a fifteen-second measurement and a five-second timeout. For the comparison of GAZSI with the batching host, use 1, 2, 4, 8 and 16 connections for all models and also 32 for BERT-base and both Qwen2.5 models. At high concurrency, check the number of requests processed by the model against the requests issued, including those still outstanding when the client stops. Restart the service for each run. Compare the two immediate-dispatch paths to control batching, then compare the complete service with the same host configuration. Use the matched pipeline runs for the pipelined-host comparison. Section 4 and Appendix A give the platform, repeat counts and additional workload schedules.
 
 ## Interpreting the measurements
 
